@@ -55,7 +55,7 @@ impl Settings {
         Ok(())
     }
 }
-pub fn credential(url: &str) -> Result<keyring::Entry> {
+fn deployment_id(url: &str) -> Result<&str> {
     let id = url
         .trim_end_matches('/')
         .strip_prefix("https://script.google.com/macros/s/")
@@ -72,7 +72,10 @@ pub fn credential(url: &str) -> Result<keyring::Entry> {
                 .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)),
         "Use the Apps Script URL ending in /macros/s/…/exec"
     );
-    Ok(keyring::Entry::new("DeploymentLog", id)?)
+    Ok(id)
+}
+pub fn credential(url: &str) -> Result<keyring::Entry> {
+    Ok(keyring::Entry::new("DeploymentLog", deployment_id(url)?)?)
 }
 pub fn call(url: &str, mut body: Value) -> Result<Value> {
     body["key"] = json!(
@@ -160,6 +163,180 @@ fn git(path: &Path, args: &[&str]) -> Result<String> {
     );
     Ok(String::from_utf8_lossy(&o.stdout).trim_end().into())
 }
+
+/// A single line from a tracked .gitignore, resolved against the repository root.
+struct IgnoreRule {
+    base: String,
+    pattern: String,
+    negated: bool,
+    dir_only: bool,
+    anchored: bool,
+    matcher: regex::Regex,
+}
+
+fn glob_matcher(glob: &str) -> Option<regex::Regex> {
+    let mut out = String::from("^");
+    let mut chars = glob.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '*' if chars.peek() == Some(&'*') => {
+                chars.next();
+                if chars.peek() == Some(&'/') {
+                    chars.next();
+                    out.push_str("(?:.*/)?");
+                } else {
+                    out.push_str(".*");
+                }
+            }
+            '*' => out.push_str("[^/]*"),
+            '?' => out.push_str("[^/]"),
+            _ => out.push_str(&regex::escape(&c.to_string())),
+        }
+    }
+    out.push('$');
+    regex::Regex::new(&out).ok()
+}
+
+fn ignore_rules(base: &str, content: &str) -> Vec<IgnoreRule> {
+    let mut rules = Vec::new();
+    for raw in content.lines() {
+        let mut text = raw.trim_end();
+        if text.is_empty() {
+            continue;
+        }
+        if let Some(rest) = text.strip_prefix("\\#") {
+            text = rest;
+        } else if text.starts_with('#') {
+            continue;
+        }
+        let negated = text.starts_with('!') && !text.starts_with("\\!");
+        if negated {
+            text = &text[1..];
+        } else if let Some(rest) = text.strip_prefix("\\!") {
+            text = rest;
+        }
+        let dir_only = text.ends_with('/');
+        let pattern = text.trim_matches('/');
+        if pattern.is_empty() {
+            continue;
+        }
+        let anchored = text.starts_with('/') || pattern.contains('/');
+        let Some(matcher) = glob_matcher(pattern) else {
+            continue;
+        };
+        rules.push(IgnoreRule {
+            base: base.to_string(),
+            pattern: pattern.to_string(),
+            negated,
+            dir_only,
+            anchored,
+            matcher,
+        });
+    }
+    rules
+}
+
+fn rule_matches(rule: &IgnoreRule, path: &str, is_dir: bool) -> bool {
+    if rule.dir_only && !is_dir {
+        return false;
+    }
+    let rel = if rule.base.is_empty() {
+        path
+    } else {
+        match path
+            .strip_prefix(&rule.base)
+            .and_then(|r| r.strip_prefix('/'))
+        {
+            Some(r) => r,
+            None => return false,
+        }
+    };
+    if rel.is_empty() {
+        return false;
+    }
+    let text = if rule.anchored {
+        rel
+    } else {
+        rel.rsplit('/').next().unwrap_or(rel)
+    };
+    rule.matcher.is_match(text)
+}
+
+fn is_ignored(rules: &[IgnoreRule], path: &str, is_dir: bool) -> bool {
+    let mut ignored = false;
+    for rule in rules {
+        if rule_matches(rule, path, is_dir) {
+            ignored = !rule.negated;
+        }
+    }
+    ignored
+}
+
+/// A representative path for a pattern that names a dist or build directory.
+fn output_candidate(rule: &IgnoreRule) -> Option<String> {
+    let name: String = rule
+        .pattern
+        .rsplit('/')
+        .next()?
+        .chars()
+        .filter(|c| *c != '*' && *c != '?')
+        .collect();
+    if name != "dist" && name != "build" {
+        return None;
+    }
+    let mut segments = Vec::new();
+    for segment in rule.pattern.split('/') {
+        if segment.is_empty() || segment == "**" {
+            continue;
+        }
+        segments.push(if segment.chars().any(|c| c == '*' || c == '?') {
+            "x"
+        } else {
+            segment
+        });
+    }
+    if segments.is_empty() {
+        return None;
+    }
+    let path = segments.join("/");
+    Some(if rule.base.is_empty() {
+        path
+    } else {
+        format!("{}/{}", rule.base, path)
+    })
+}
+
+/// Whether the selected commit ignores a `dist` or `build` output directory.
+/// Only tracked .gitignore files at that commit are read; the work tree and the
+/// checked-out branch are never touched.
+pub fn outputs_ignored(root: &Path, commit: &str) -> Result<bool> {
+    let listing = git(root, &["ls-tree", "-r", "--name-only", "-z", commit])?;
+    let mut files: Vec<(usize, String)> = listing
+        .split('\0')
+        .filter(|p| *p == ".gitignore" || p.ends_with("/.gitignore"))
+        .map(|p| (p.matches('/').count(), p.to_string()))
+        .collect();
+    files.sort();
+    let mut rules = Vec::new();
+    for (_, file) in files {
+        let Ok(content) = git(root, &["show", &format!("{commit}:{file}")]) else {
+            continue;
+        };
+        let base = file.strip_suffix("/.gitignore").unwrap_or("");
+        rules.extend(ignore_rules(base, &content));
+    }
+    if rules.is_empty() {
+        return Ok(false);
+    }
+    let mut candidates = vec!["dist".to_string(), "build".to_string()];
+    candidates.extend(rules.iter().filter_map(output_candidate));
+    for path in candidates {
+        if is_ignored(&rules, &path, true) || is_ignored(&rules, &format!("{path}/_"), false) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
 #[derive(Clone)]
 pub struct Commit {
     pub hash: String,
@@ -180,6 +357,7 @@ pub struct Repo {
     pub branch: String,
     pub user: String,
     pub commits: Vec<Commit>,
+    pub outputs_ignored: bool,
 }
 pub fn open(path: &Path, n: usize) -> Result<Repo> {
     open_branch(path, n, None)
@@ -250,6 +428,7 @@ pub fn open_branch(path: &Path, n: usize, selected: Option<&str>) -> Result<Repo
         })
         .collect();
     ensure!(!commits.is_empty(), "No commits found.");
+    let outputs_ignored = outputs_ignored(&root, &commits[0].hash).unwrap_or(false);
     Ok(Repo {
         reference,
         branches,
@@ -257,6 +436,7 @@ pub fn open_branch(path: &Path, n: usize, selected: Option<&str>) -> Result<Repo
         branch,
         user,
         commits,
+        outputs_ignored,
     })
 }
 /// Revalidate a frozen selection immediately before review and before each write.
@@ -341,6 +521,35 @@ impl Review {
 pub fn log_payload(record: Value, force: bool) -> Value {
     json!({"action":"log","record":record,"force":force})
 }
+fn dependency_file(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    const MANIFESTS: &[&str] = &[
+        "package.json",
+        "requirements.txt",
+        "pipfile",
+        "pyproject.toml",
+        "composer.json",
+        "gemfile",
+        "pom.xml",
+        "build.gradle",
+        "go.mod",
+        "go.sum",
+        "cargo.toml",
+    ];
+    MANIFESTS.contains(&name.as_str())
+        || name.ends_with(".lock")
+        || name.ends_with(".lockb")
+        || name.ends_with("lock.json")
+        || name.ends_with("lock.yaml")
+        || name.ends_with("lock.yml")
+        || name.ends_with("lock.toml")
+        || name.ends_with("lockfile")
+        || matches!(
+            name.as_str(),
+            "npm-shrinkwrap.json" | "shrinkwrap.yaml" | "shrinkwrap.yml"
+        )
+}
+
 fn suggestion(root: &Path, c: &Commit, prev: &str) -> (&'static str, String) {
     let since = (4..=64).contains(&prev.len())
         && prev.bytes().all(|b| b.is_ascii_hexdigit())
@@ -366,32 +575,9 @@ fn suggestion(root: &Path, c: &Commit, prev: &str) -> (&'static str, String) {
     };
     let (install, hint) = match diff {
         Ok(s) => {
-            const MANIFESTS: &[&str] = &[
-                "package.json",
-                "package-lock.json",
-                "yarn.lock",
-                "pnpm-lock.yaml",
-                "bun.lockb",
-                "bun.lock",
-                "requirements.txt",
-                "Pipfile",
-                "Pipfile.lock",
-                "poetry.lock",
-                "pyproject.toml",
-                "composer.json",
-                "composer.lock",
-                "Gemfile",
-                "Gemfile.lock",
-                "pom.xml",
-                "build.gradle",
-                "go.mod",
-                "go.sum",
-                "Cargo.toml",
-                "Cargo.lock",
-            ];
             let files: Vec<_> = s
                 .split('\0')
-                .filter(|path| MANIFESTS.contains(&path.rsplit('/').next().unwrap_or_default()))
+                .filter(|path| dependency_file(path))
                 .take(3)
                 .collect();
             let scope = if since {
@@ -422,9 +608,11 @@ mod tests {
     }
     #[test]
     fn endpoint() {
-        assert!(credential("https://script.google.com/macros/s/test-id/exec").is_ok());
-        assert!(credential("https://script.google.com.example.org/macros/s/test-id/exec").is_err());
-        assert!(credential("https://script.google.com/macros/s/test-id/exec?x=y").is_err());
+        assert!(deployment_id("https://script.google.com/macros/s/test-id/exec").is_ok());
+        assert!(
+            deployment_id("https://script.google.com.example.org/macros/s/test-id/exec").is_err()
+        );
+        assert!(deployment_id("https://script.google.com/macros/s/test-id/exec?x=y").is_err());
     }
     #[test]
     fn logging_contract() {
@@ -472,6 +660,191 @@ mod tests {
         assert!(preview()?.warning.is_empty());
         git(dir, &["checkout", "--detach", "-q"])?;
         assert!(open(dir, 30)?.branch.is_empty());
+        Ok(())
+    }
+    #[test]
+    fn lockfile_and_manifest_suggestions() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        git(dir, &["init", "-q", "-b", "main"])?;
+        let write = |name: &str, body: &str| -> Result<()> {
+            let path = dir.join(name);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(path, body)?;
+            Ok(())
+        };
+        let commit = |message: &str| -> Result<()> {
+            git(dir, &["add", "."])?;
+            git(
+                dir,
+                &[
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.org",
+                    "-c",
+                    "commit.gpgSign=false",
+                    "commit",
+                    "-qm",
+                    message,
+                ],
+            )?;
+            Ok(())
+        };
+        write("README.md", "base")?;
+        commit("base")?;
+        for name in [
+            "frontend/package.json",
+            "apps/web/pnpm-lock.yaml",
+            "tools/cli/package-lock.json",
+            "packages/ui/yarn.lock",
+            "mobile/bun.lockb",
+            "mobile2/bun.lock",
+            "server/Cargo.lock",
+            "services/api/poetry.lock",
+            "scripts/custom-deps.lock",
+            "npm-shrinkwrap.json",
+            "nested/sub/requirements.txt",
+            "nested/sub/Gemfile.lock",
+        ] {
+            write(name, "changed")?;
+            commit(name)?;
+            let r = open(dir, 30)?;
+            assert_eq!(
+                suggestion(dir, &r.commits[0], "--help").0,
+                "Yes",
+                "expected install suggestion for {name}"
+            );
+        }
+        for name in [
+            "docs/clock.md",
+            "src/block.rs",
+            "apps/web/styles.css",
+            "README.md",
+        ] {
+            write(name, "unrelated change")?;
+            commit(name)?;
+            let r = open(dir, 30)?;
+            assert_eq!(
+                suggestion(dir, &r.commits[0], "--help").0,
+                "No",
+                "expected no install suggestion for {name}"
+            );
+        }
+        Ok(())
+    }
+    fn ignore_case(root_ignore: &str, extra: &[(&str, &str)]) -> Result<bool> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        git(dir, &["init", "-q", "-b", "main"])?;
+        fs::write(dir.join(".gitignore"), root_ignore)?;
+        fs::write(dir.join("README.md"), "readme")?;
+        for (name, body) in extra {
+            let path = dir.join(name);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, body)?;
+        }
+        git(dir, &["add", "."])?;
+        git(
+            dir,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.org",
+                "-c",
+                "commit.gpgSign=false",
+                "commit",
+                "-qm",
+                "init",
+            ],
+        )?;
+        let head = git(dir, &["rev-parse", "HEAD"])?;
+        let direct = outputs_ignored(dir, &head)?;
+        assert_eq!(direct, outputs_ignored(dir, &head)?);
+        assert_eq!(open(dir, 30)?.outputs_ignored, direct);
+        Ok(direct)
+    }
+    #[test]
+    fn gitignored_outputs() -> Result<()> {
+        for ignore in [
+            "dist/\n",
+            "build/\n",
+            "/dist/\n",
+            "dist\n",
+            "dist/**\n",
+            "build/*\n",
+            "**/dist/\n",
+            "frontend/dist/\n",
+            "dist/\n!dist/keep.txt\n",
+            "node_modules/\nbuild/\n.env\n",
+        ] {
+            assert!(
+                ignore_case(ignore, &[])?,
+                "{ignore:?} should count as ignored"
+            );
+        }
+        for ignore in [
+            "",
+            "node_modules/\n.env\n",
+            "dist/\n!dist/\n",
+            "!dist/\n",
+            "# dist/\n",
+            "dist-archive/\n",
+            "dist/*\n!dist/_\n",
+        ] {
+            assert!(!ignore_case(ignore, &[])?, "{ignore:?} should not count");
+        }
+        assert!(ignore_case("", &[("frontend/.gitignore", "dist/\n")])?);
+        assert!(ignore_case("", &[("services/api/.gitignore", "build/\n")])?);
+        assert!(!ignore_case("", &[("frontend/.gitignore", "# dist/\n")])?);
+        Ok(())
+    }
+    #[test]
+    fn gitignore_is_taken_from_the_selected_commit() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        git(dir, &["init", "-q", "-b", "main"])?;
+        fs::write(dir.join("README.md"), "first")?;
+        git(dir, &["add", "."])?;
+        git(
+            dir,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.org",
+                "-c",
+                "commit.gpgSign=false",
+                "commit",
+                "-qm",
+                "first",
+            ],
+        )?;
+        let first = git(dir, &["rev-parse", "HEAD"])?;
+        assert!(!outputs_ignored(dir, &first)?);
+        fs::write(dir.join(".gitignore"), "dist/\n")?;
+        git(dir, &["add", ".gitignore"])?;
+        git(
+            dir,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.org",
+                "-c",
+                "commit.gpgSign=false",
+                "commit",
+                "-qm",
+                "ignore dist",
+            ],
+        )?;
+        let second = git(dir, &["rev-parse", "HEAD"])?;
+        assert!(outputs_ignored(dir, &second)?);
+        assert!(!outputs_ignored(dir, &first)?);
+        assert!(open(dir, 30)?.outputs_ignored);
         Ok(())
     }
 }

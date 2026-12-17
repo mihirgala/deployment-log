@@ -9,6 +9,7 @@ struct Draft {
     picks: [String; 3],
     hash: String,
     branch: String,
+    build_manual: bool,
 }
 fn name(p: &Path) -> String {
     p.file_name()
@@ -68,6 +69,8 @@ struct Desk {
     icons: std::collections::HashMap<PathBuf, Option<PathBuf>>,
     picking_branch: Option<&'static str>,
     drafts: std::collections::HashMap<(PathBuf, String), Draft>,
+    build_manual: bool,
+    build_serial: u64,
 }
 fn choices(s: &str) -> impl Iterator<Item = &str> {
     s.split(',').map(str::trim).filter(|x| !x.is_empty())
@@ -137,6 +140,8 @@ impl Desk {
             icons: Default::default(),
             picking_branch: None,
             drafts: Default::default(),
+            build_manual: false,
+            build_serial: 0,
         }
     }
     fn set(&self, i: usize, v: String, w: &mut Window, cx: &mut Context<Self>) {
@@ -185,6 +190,43 @@ impl Desk {
         }
         fallback()
     }
+    /// Re-check whether the selected commit ignores dist/build. Runs Git off
+    /// the UI thread and drops stale answers; manual choices are never replaced.
+    fn check_build(&mut self, cx: &mut Context<Self>) {
+        if self.build_manual {
+            return;
+        }
+        let Some(repo) = self.repo.as_ref() else {
+            return;
+        };
+        let root = repo.root.clone();
+        let Some(hash) = repo.commits.get(self.selected).map(|c| c.hash.clone()) else {
+            return;
+        };
+        self.build_serial = self.build_serial.wrapping_add(1);
+        let serial = self.build_serial;
+        let (task_root, task_hash) = (root.clone(), hash.clone());
+        let task = cx
+            .background_executor()
+            .spawn(async move { outputs_ignored(&task_root, &task_hash).unwrap_or(false) });
+        cx.spawn(async move |this, cx| {
+            let ignored = task.await;
+            let _ = this.update(cx, |s, cx| {
+                if serial != s.build_serial || s.build_manual {
+                    return;
+                }
+                let same = s.repo.as_ref().is_some_and(|r| {
+                    r.root == root && r.commits.get(s.selected).is_some_and(|c| c.hash == hash)
+                });
+                if !same {
+                    return;
+                }
+                s.picks[2] = if ignored { "Yes".into() } else { String::new() };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
     fn work(
         &mut self,
         label: &str,
@@ -223,6 +265,7 @@ impl Desk {
                                 .take()
                                 .unwrap_or_else(|| old.commits[self.selected].hash.clone()),
                             branch: old.branch.clone(),
+                            build_manual: self.build_manual,
                         },
                     );
                 }
@@ -246,10 +289,12 @@ impl Desk {
                     project,
                     r.branch.clone(),
                     user,
-                    String::new(),
+                    date("today")?,
                     String::new(),
                 ];
                 self.picks = Default::default();
+                self.build_manual = false;
+                self.build_serial = self.build_serial.wrapping_add(1);
                 if choices(&self.cfg.sides).any(|v| v == side) {
                     self.picks[1] = side
                 }
@@ -265,6 +310,7 @@ impl Desk {
                         {
                             values = d.values;
                             self.picks = d.picks;
+                            self.build_manual = d.build_manual;
                             for (i, list) in [&self.cfg.environments, &self.cfg.sides]
                                 .into_iter()
                                 .enumerate()
@@ -276,6 +322,7 @@ impl Desk {
                         }
                     }
                 }
+                let ignored = r.outputs_ignored;
                 for (i, v) in values.into_iter().enumerate() {
                     self.set(i, v, w, cx)
                 }
@@ -283,6 +330,14 @@ impl Desk {
                     self.load_icons(vec![r.root.clone()], cx)
                 }
                 self.repo = Some(r);
+                if !self.build_manual {
+                    if self.selected == 0 {
+                        self.picks[2] = if ignored { "Yes".into() } else { String::new() };
+                    } else {
+                        self.picks[2].clear();
+                        self.check_build(cx);
+                    }
+                }
                 self.settings = false;
                 self.review = None;
                 self.success = None;
@@ -357,6 +412,7 @@ impl Desk {
                 let n = self.cfg.count;
                 self.serial += 1;
                 let serial = self.serial;
+                self.build_serial = self.build_serial.wrapping_add(1);
                 self.loading = Some(p.clone());
                 let task = cx.background_executor().spawn(async move {
                     match reference {
@@ -393,11 +449,18 @@ impl Desk {
             Action::Choose(i) => {
                 self.selected = i;
                 self.missing_hash = None;
+                if !self.build_manual {
+                    self.picks[2].clear();
+                    self.check_build(cx);
+                }
             }
             Action::Pick(i, v) => {
                 if i == 3 {
                     self.review.as_mut().unwrap().install = v
                 } else {
+                    if i == 2 {
+                        self.build_manual = true;
+                    }
                     self.picks[i] = v
                 }
             }
@@ -491,7 +554,7 @@ impl Desk {
                         && !branch.is_empty()
                         && !user.is_empty()
                         && self.picks.iter().all(|v| !v.is_empty()),
-                    "Enter project, branch and deployer, then select environment, side and build."
+                    "Enter project, branch and deployer, then select environment, side and build on server."
                 );
                 let url = self.cfg.url.clone();
 
@@ -551,9 +614,10 @@ impl Desk {
                 self.success = None;
                 self.picks[0].clear();
                 self.picks[2].clear();
-                for i in 3..5 {
-                    self.set(i, String::new(), w, cx)
-                }
+                self.build_manual = false;
+                self.set(3, date("today")?, w, cx);
+                self.set(4, String::new(), w, cx);
+                self.check_build(cx);
             }
         }
         Ok(())
@@ -762,7 +826,7 @@ impl Desk {
     fn panel(&self, cx: &Context<Self>) -> Div {
         let base = col().gap_4().w_full();
         if self.settings {
-            return base.child(title("Connection")).child(label("Use your team’s Google Apps Script deployment. The key stays in Windows Credential Manager."))
+            return base.child(title("Connection")).child(label("Use your team’s Google Apps Script deployment. The key is stored in your system credential manager."))
  .child(self.field(5,"Web app URL")).child(self.field(6,"Team key")).child(self.field(7,"Environments · comma separated")).child(self.field(8,"Application sides · comma separated")).child(self.field(9,"Recent commits · 5 to 200, applied on refresh"))
  .child(row().child(self.btn("test","Save & test",Action::Test,true,cx)).child(self.btn("save","Save",Action::Save,false,cx)).child(self.btn("back","Back",Action::Back,false,cx)));
         }
@@ -789,7 +853,7 @@ impl Desk {
                 ("deployerName", "Deployer"),
                 ("environment", "Environment"),
                 ("frontendBackend", "Side"),
-                ("buildRequired", "Build required"),
+                ("buildRequired", "Build on server"),
                 ("requestDate", "Requested"),
                 ("toBeDeployedOn", "Deploy on"),
                 ("additionalComments", "Notes"),
@@ -869,7 +933,7 @@ impl Desk {
                         .flex_wrap()
                         .gap_5()
                         .child(self.options(1, "Application side", &self.cfg.sides, cx))
-                        .child(self.options(2, "Build required", "Yes,No", cx)),
+                        .child(self.options(2, "Build on server", "Yes,No", cx)),
                 )
                 .child(
                     row()
@@ -938,7 +1002,13 @@ fn dot(c: u32) -> Div {
 fn hash(s: &str) -> Div {
     div()
         .flex_none()
-        .font_family("Consolas")
+        .font_family(if cfg!(windows) {
+            "Consolas"
+        } else if cfg!(target_os = "macos") {
+            "Menlo"
+        } else {
+            "DejaVu Sans Mono"
+        })
         .text_xs()
         .text_color(rgb(0xc4b5fd))
         .child(s.to_owned())
