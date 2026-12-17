@@ -1466,6 +1466,7 @@ fn main() {
                         ),
                         ..Default::default()
                     }),
+                    app_id: Some("deployment-log".into()),
                     ..Default::default()
                 },
                 |w, cx| {

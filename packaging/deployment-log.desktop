@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Deployment Log
+Comment=Record deployments in Google Sheets from local Git repositories
+Exec=deployment-log %f
+Icon=deployment-log
+Terminal=false
+Categories=Development;RevisionControl;
+StartupWMClass=deployment-log

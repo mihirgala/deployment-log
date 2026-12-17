@@ -58,14 +58,18 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           mkdir artifacts
-          tar -czf artifacts/deployment-log-linux-x64.tar.gz README.md -C target/release deployment-log
+          pkg="$RUNNER_TEMP/deployment-log-linux"
+          mkdir -p "$pkg"
+          cp target/release/deployment-log README.md packaging/deployment-log.desktop packaging/icon.png "$pkg/"
+          tar -czf artifacts/deployment-log-linux-x64.tar.gz -C "$pkg" deployment-log README.md deployment-log.desktop icon.png
       - name: Package macOS app
         if: runner.os == 'macOS'
         run: |
           app="Deployment Log.app"
-          mkdir -p "$app/Contents/MacOS" artifacts
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" artifacts
           cp target/release/deployment-log "$app/Contents/MacOS/"
           cp packaging/Info.plist "$app/Contents/"
+          cp packaging/icon.icns "$app/Contents/Resources/icon.icns"
           plutil -lint "$app/Contents/Info.plist"
           codesign --force --sign - "$app"
           tar -czf artifacts/deployment-log-macos-arm64.tar.gz "$app" README.md

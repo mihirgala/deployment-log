@@ -25,4 +25,6 @@ GitHub Actions builds and tests Windows x64, macOS on Apple silicon and Linux x6
 
 The app reads icons from local HTML links and common favicon, icon and logo paths. It supports JPEG, PNG, ICO, SVG, WebP, GIF and BMP. Missing icons use a folder symbol. It never fetches remote icons. Use Rescan after adding icons.
 
+The desktop app icon lives in packaging (icon.svg, icon.png, icon.ico, icon.icns). Windows builds embed it in the executable for Explorer, window and taskbar icons. The macOS app bundle uses icon.icns from Info.plist. The Linux archive includes icon.png and deployment-log.desktop so desktop environments can show and launch it with the same icon.
+
 Drafts stay in memory per repository and branch. If a selected commit leaves the visible history, choose another commit before reviewing. Before sending, the app rechecks the commit against the local Git ref. A duplicate override applies to one submission attempt.
