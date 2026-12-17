@@ -1,0 +1,77 @@
+name: Desktop builds
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            platform: windows-x64
+          - runner: macos-15
+            platform: macos-arm64
+          - runner: ubuntu-24.04
+            platform: linux-x64
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Linux development libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config clang libssl-dev libdbus-1-dev libfontconfig1-dev libfreetype-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev libvulkan-dev libasound2-dev libgtk-3-dev libx11-xcb-dev libxdo-dev libzstd-dev
+      - name: Use stable Rust
+        run: rustup update stable --no-self-update
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.platform }}
+      - name: Build
+        run: cargo +stable build --locked --release
+      - name: Test
+        run: cargo +stable test --locked --release
+      - name: Package Windows
+        if: runner.os == 'Windows'
+        run: |
+          New-Item -ItemType Directory -Path artifacts
+          Copy-Item target/release/deployment-log.exe,README.md artifacts/
+      - name: Package Linux
+        if: runner.os == 'Linux'
+        run: |
+          mkdir artifacts
+          tar -czf artifacts/deployment-log-linux-x64.tar.gz README.md -C target/release deployment-log
+      - name: Package macOS app
+        if: runner.os == 'macOS'
+        run: |
+          app="Deployment Log.app"
+          mkdir -p "$app/Contents/MacOS" artifacts
+          cp target/release/deployment-log "$app/Contents/MacOS/"
+          cp packaging/Info.plist "$app/Contents/"
+          plutil -lint "$app/Contents/Info.plist"
+          codesign --force --sign - "$app"
+          tar -czf artifacts/deployment-log-macos-arm64.tar.gz "$app" README.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deployment-log-${{ matrix.platform }}
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 14
