@@ -205,6 +205,10 @@ impl Desk {
         };
         self.build_serial = self.build_serial.wrapping_add(1);
         let serial = self.build_serial;
+        if let Some(ignored) = cached_outputs_ignored(&root, &hash) {
+            self.picks[2] = if ignored { "Yes".into() } else { "No".into() };
+            return;
+        }
         let (task_root, task_hash) = (root.clone(), hash.clone());
         let task = cx
             .background_executor()
@@ -221,7 +225,7 @@ impl Desk {
                 if !same {
                     return;
                 }
-                s.picks[2] = if ignored { "Yes".into() } else { String::new() };
+                s.picks[2] = if ignored { "Yes".into() } else { "No".into() };
                 cx.notify();
             });
         })
@@ -322,7 +326,6 @@ impl Desk {
                         }
                     }
                 }
-                let ignored = r.outputs_ignored;
                 for (i, v) in values.into_iter().enumerate() {
                     self.set(i, v, w, cx)
                 }
@@ -331,12 +334,8 @@ impl Desk {
                 }
                 self.repo = Some(r);
                 if !self.build_manual {
-                    if self.selected == 0 {
-                        self.picks[2] = if ignored { "Yes".into() } else { String::new() };
-                    } else {
-                        self.picks[2].clear();
-                        self.check_build(cx);
-                    }
+                    self.picks[2].clear();
+                    self.check_build(cx);
                 }
                 self.settings = false;
                 self.review = None;
@@ -1034,6 +1033,71 @@ fn title(s: &str) -> Div {
 fn warn(s: &str) -> Div {
     label(s).text_color(rgb(0xffce84))
 }
+fn bone() -> Div {
+    div().h(px(12.)).rounded_md().bg(rgb(0x1e1e22))
+}
+fn skeleton() -> Div {
+    let field = |name_w: f32| {
+        col()
+            .gap_2()
+            .flex_1()
+            .min_w_0()
+            .child(bone().w(px(name_w)).h(px(10.)))
+            .child(bone().w_full().h(px(34.)))
+    };
+    let options = |name_w: f32, buttons: &[f32]| {
+        col().gap_2().child(bone().w(px(name_w)).h(px(10.))).child(
+            row()
+                .gap_2()
+                .children(buttons.iter().map(|w| bone().w(px(*w)).h(px(34.)))),
+        )
+    };
+    div().flex_1().min_w_0().min_h_0().overflow_hidden().child(
+        row().justify_center().child(
+            col()
+                .flex_1()
+                .min_w_0()
+                .max_w(px(740.))
+                .p(px(30.))
+                .gap_5()
+                .child(
+                    col()
+                        .gap_2()
+                        .child(bone().w(px(190.)).h(px(22.)))
+                        .child(bone().w(px(310.)).h(px(11.))),
+                )
+                .child(
+                    row()
+                        .p_3()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(rgb(LINE))
+                        .bg(rgb(0x161618))
+                        .child(bone().size(px(8.)).rounded_full())
+                        .child(bone().w(px(58.)).h(px(10.)))
+                        .child(bone().flex_1().h(px(12.))),
+                )
+                .child(row().gap_3().child(field(70.)).child(field(70.)))
+                .child(field(70.))
+                .child(div().h(px(1.)).bg(rgb(LINE)))
+                .child(options(96., &[76., 76., 76.]))
+                .child(options(112., &[88., 76.]))
+                .child(
+                    col()
+                        .gap_2()
+                        .child(bone().w(px(150.)).h(px(10.)))
+                        .child(bone().w_full().h(px(34.))),
+                )
+                .child(
+                    col()
+                        .gap_2()
+                        .child(bone().w(px(170.)).h(px(10.)))
+                        .child(bone().w_full().h(px(76.))),
+                )
+                .child(row().justify_end().child(bone().w(px(156.)).h(px(34.)))),
+        ),
+    )
+}
 impl Render for Desk {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let locked = self.review.is_some() || self.settings || self.success.is_some() || self.busy;
@@ -1106,7 +1170,19 @@ impl Render for Desk {
                     }),
             );
         }
-        if count == 0 {
+        if total == 0 && self.loading.is_some() {
+            for _ in 0..7 {
+                list = list.child(
+                    row()
+                        .h(px(36.))
+                        .flex_none()
+                        .px_2()
+                        .gap_2()
+                        .child(bone().size(px(18.)))
+                        .child(bone().flex_1().h(px(12.))),
+                );
+            }
+        } else if count == 0 {
             list = list.child(
                 label(if total == 0 {
                     "No repositories yet"
@@ -1171,109 +1247,112 @@ impl Render for Desk {
                 .when(locked, |b| b.opacity(0.45).occlude()),
         );
         let mut body = div().flex().flex_1().min_h_0().child(side);
-        if let Some(repo) = &self.repo {
-            let header = col()
-                .gap_2()
-                .p_4()
-                .border_b_1()
-                .border_color(rgb(LINE))
-                .child(
-                    row()
-                        .justify_between()
-                        .child(caption("Commits"))
-                        .when(!locked, |b| {
-                            b.child(self.btn(
-                                "refresh",
-                                "Refresh",
-                                Action::Branch(repo.root.clone(), repo.reference.clone()),
-                                false,
-                                cx,
-                            ))
-                        }),
-                )
-                .child(self.branch_button("branch-select", repo, cx));
-            let history = col()
-                .id(SharedString::from(format!(
-                    "commits-{}-{}",
-                    repo.reference,
-                    repo.root.display()
-                )))
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .p_2()
-                .gap_1()
-                .children(repo.commits.iter().enumerate().map(|(i, c)| {
-                    let active = self.missing_hash.is_none() && i == self.selected;
+        if self.loading.is_some() {
+            body = body.child(skeleton());
+        } else {
+            if let Some(repo) = &self.repo {
+                let header =
                     col()
-                        .id(("commit", i))
-                        .flex_none()
-                        .gap_1p5()
-                        .p_3()
-                        .rounded_lg()
-                        .border_1()
-                        .border_color(rgb(if active { 0x44444b } else { 0x0e0e10 }))
-                        .bg(rgb(if active { 0x222226 } else { 0x0e0e10 }))
-                        .child(
-                            row()
-                                .child(hash(&c.short))
-                                .child(div().flex_1())
-                                .when(active, |b| b.child(Icon::new(I::Check).size(px(15.)))),
-                        )
-                        .child(caption(&c.subject).truncate())
-                        .child(label(&c.meta).text_xs().truncate())
-                        .when(!locked, |b| {
-                            b.cursor_pointer()
-                                .hover(|h| h.bg(rgb(0x202023)))
-                                .on_click(cx.listener(move |s, _, w, cx| {
-                                    let _ = s.act(Action::Choose(i), w, cx);
-                                    cx.notify()
-                                }))
-                        })
-                }));
+                        .gap_2()
+                        .p_4()
+                        .border_b_1()
+                        .border_color(rgb(LINE))
+                        .child(row().justify_between().child(caption("Commits")).when(
+                            !locked,
+                            |b| {
+                                b.child(self.btn(
+                                    "refresh",
+                                    "Refresh",
+                                    Action::Branch(repo.root.clone(), repo.reference.clone()),
+                                    false,
+                                    cx,
+                                ))
+                            },
+                        ))
+                        .child(self.branch_button("branch-select", repo, cx));
+                let history = col()
+                    .id(SharedString::from(format!(
+                        "commits-{}-{}",
+                        repo.reference,
+                        repo.root.display()
+                    )))
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_2()
+                    .gap_1()
+                    .children(repo.commits.iter().enumerate().map(|(i, c)| {
+                        let active = self.missing_hash.is_none() && i == self.selected;
+                        col()
+                            .id(("commit", i))
+                            .flex_none()
+                            .gap_1p5()
+                            .p_3()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(rgb(if active { 0x44444b } else { 0x0e0e10 }))
+                            .bg(rgb(if active { 0x222226 } else { 0x0e0e10 }))
+                            .child(
+                                row()
+                                    .child(hash(&c.short))
+                                    .child(div().flex_1())
+                                    .when(active, |b| b.child(Icon::new(I::Check).size(px(15.)))),
+                            )
+                            .child(caption(&c.subject).truncate())
+                            .child(label(&c.meta).text_xs().truncate())
+                            .when(!locked, |b| {
+                                b.cursor_pointer().hover(|h| h.bg(rgb(0x202023))).on_click(
+                                    cx.listener(move |s, _, w, cx| {
+                                        let _ = s.act(Action::Choose(i), w, cx);
+                                        cx.notify()
+                                    }),
+                                )
+                            })
+                    }));
 
+                body = body.child(
+                    col()
+                        .w(px(if compact { 225. } else { 294. }))
+                        .flex_none()
+                        .bg(rgb(0x0e0e10))
+                        .border_r_1()
+                        .border_color(rgb(LINE))
+                        .child(header)
+                        .child(history),
+                );
+            }
             body = body.child(
                 col()
-                    .w(px(if compact { 225. } else { 294. }))
-                    .flex_none()
-                    .bg(rgb(0x0e0e10))
-                    .border_r_1()
-                    .border_color(rgb(LINE))
-                    .child(header)
-                    .child(history),
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .id("form")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .child(
+                                row().justify_center().child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .max_w(px(740.))
+                                        .p(if compact { px(18.) } else { px(30.) })
+                                        .child(self.panel(cx)),
+                                ),
+                            ),
+                    )
+                    .when(!self.status.is_empty(), |b| {
+                        b.child(
+                            div()
+                                .p_3()
+                                .border_t_1()
+                                .border_color(rgb(LINE))
+                                .child(warn(&self.status)),
+                        )
+                    }),
             );
         }
-        body = body.child(
-            col()
-                .flex_1()
-                .min_w_0()
-                .child(
-                    div()
-                        .id("form")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .child(
-                            row().justify_center().child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .max_w(px(740.))
-                                    .p(if compact { px(18.) } else { px(30.) })
-                                    .child(self.panel(cx)),
-                            ),
-                        ),
-                )
-                .when(!self.status.is_empty(), |b| {
-                    b.child(
-                        div()
-                            .p_3()
-                            .border_t_1()
-                            .border_color(rgb(LINE))
-                            .child(warn(&self.status)),
-                    )
-                }),
-        );
         col()
             .size_full()
             .bg(rgb(0x09090b))
@@ -1302,11 +1381,14 @@ impl Render for Desk {
                             .text_base()
                             .child("Deployment Log"),
                     )
-                    .when_some(self.repo.as_ref(), |b, r| {
-                        b.child(label("/"))
-                            .child(self.project_icon(&r.root))
-                            .child(label(&name(&r.root)).truncate())
-                    })
+                    .when_some(
+                        self.repo.as_ref().filter(|_| self.loading.is_none()),
+                        |b, r| {
+                            b.child(label("/"))
+                                .child(self.project_icon(&r.root))
+                                .child(label(&name(&r.root)).truncate())
+                        },
+                    )
                     .child(div().flex_1())
                     .when_some(self.loading.as_ref(), |b, p| {
                         b.child(

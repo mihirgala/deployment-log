@@ -3,9 +3,11 @@ use chrono::{Local, NaiveDate};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
     process::Command,
+    sync::{LazyLock, Mutex},
     time::Duration,
 };
 
@@ -306,14 +308,38 @@ fn output_candidate(rule: &IgnoreRule) -> Option<String> {
     })
 }
 
+/// A commit's tree never changes, so its ignore result can be memoized by root and hash.
+static OUTPUT_CACHE: LazyLock<Mutex<HashMap<(PathBuf, String), bool>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub fn cached_outputs_ignored(root: &Path, commit: &str) -> Option<bool> {
+    OUTPUT_CACHE
+        .lock()
+        .ok()?
+        .get(&(root.to_path_buf(), commit.to_string()))
+        .copied()
+}
+
 /// Whether the selected commit ignores a `dist` or `build` output directory.
 /// Only tracked .gitignore files at that commit are read; the work tree and the
 /// checked-out branch are never touched.
 pub fn outputs_ignored(root: &Path, commit: &str) -> Result<bool> {
+    if let Some(ignored) = cached_outputs_ignored(root, commit) {
+        return Ok(ignored);
+    }
+    let ignored = scan_outputs_ignored(root, commit)?;
+    if let Ok(mut cache) = OUTPUT_CACHE.lock() {
+        cache.insert((root.to_path_buf(), commit.to_string()), ignored);
+    }
+    Ok(ignored)
+}
+
+fn scan_outputs_ignored(root: &Path, commit: &str) -> Result<bool> {
     let listing = git(root, &["ls-tree", "-r", "--name-only", "-z", commit])?;
-    let mut files: Vec<(usize, String)> = listing
-        .split('\0')
-        .filter(|p| *p == ".gitignore" || p.ends_with("/.gitignore"))
+    let tracked: Vec<&str> = listing.split('\0').filter(|p| !p.is_empty()).collect();
+    let mut files: Vec<(usize, String)> = tracked
+        .iter()
+        .filter(|p| **p == ".gitignore" || p.ends_with("/.gitignore"))
         .map(|p| (p.matches('/').count(), p.to_string()))
         .collect();
     files.sort();
@@ -331,9 +357,17 @@ pub fn outputs_ignored(root: &Path, commit: &str) -> Result<bool> {
     let mut candidates = vec!["dist".to_string(), "build".to_string()];
     candidates.extend(rules.iter().filter_map(output_candidate));
     for path in candidates {
-        if is_ignored(&rules, &path, true) || is_ignored(&rules, &format!("{path}/_"), false) {
-            return Ok(true);
+        let ignored =
+            is_ignored(&rules, &path, true) || is_ignored(&rules, &format!("{path}/_"), false);
+        if !ignored {
+            continue;
         }
+        // Tracked files are never ignored, even when a pattern names their folder.
+        let prefix = format!("{path}/");
+        if tracked.iter().any(|p| *p == path || p.starts_with(&prefix)) {
+            continue;
+        }
+        return Ok(true);
     }
     Ok(false)
 }
@@ -357,30 +391,65 @@ pub struct Repo {
     pub branch: String,
     pub user: String,
     pub commits: Vec<Commit>,
-    pub outputs_ignored: bool,
 }
 pub fn open(path: &Path, n: usize) -> Result<Repo> {
     open_branch(path, n, None)
 }
 pub fn open_branch(path: &Path, n: usize, selected: Option<&str>) -> Result<Repo> {
-    let root = PathBuf::from(git(path, &["rev-parse", "--show-toplevel"])?);
-    let head = git(&root, &["symbolic-ref", "--quiet", "HEAD"]).unwrap_or_else(|_| "HEAD".into());
-    let mut branches: Vec<String> = git(
-        &root,
-        &[
-            "for-each-ref",
-            "--sort=refname",
-            "--format=%(refname)%09%(symref)",
-            "refs/heads/",
-            "refs/remotes/",
-        ],
-    )?
-    .lines()
-    .filter_map(|line| {
-        let (reference, sym) = line.split_once('\t').unwrap_or((line, ""));
-        (sym.is_empty() && !reference.is_empty()).then(|| reference.to_owned())
-    })
-    .collect();
+    // All five Git reads are independent and read-only. Starting them together
+    // keeps project switching to one process-start latency instead of five.
+    let requested = selected.unwrap_or("HEAD").to_string();
+    let limit = format!("-n{}", n.clamp(5, 200));
+    let (root, head, refs, user, log) = std::thread::scope(|scope| {
+        let root = scope.spawn(|| git(path, &["rev-parse", "--show-toplevel"]));
+        let head = scope.spawn(|| git(path, &["symbolic-ref", "--quiet", "HEAD"]));
+        let refs = scope.spawn(|| {
+            git(
+                path,
+                &[
+                    "for-each-ref",
+                    "--sort=refname",
+                    "--format=%(refname)%09%(symref)",
+                    "refs/heads/",
+                    "refs/remotes/",
+                ],
+            )
+        });
+        let user = scope.spawn(|| git(path, &["config", "user.name"]));
+        let log = scope.spawn(|| {
+            git(
+                path,
+                &[
+                    "log",
+                    "--no-show-signature",
+                    &limit,
+                    "--format=%H%x1f%h%x1f%an · %ar%x1f%s",
+                    &requested,
+                    "--",
+                ],
+            )
+        });
+        let join = |r: std::thread::Result<Result<String>>| match r {
+            Ok(v) => v,
+            Err(_) => Err(anyhow::anyhow!("Git command failed.")),
+        };
+        (
+            join(root.join()),
+            head.join().ok().and_then(|r| r.ok()),
+            join(refs.join()),
+            user.join().ok().and_then(|r| r.ok()),
+            join(log.join()),
+        )
+    });
+    let root = PathBuf::from(root?);
+    let head = head.unwrap_or_else(|| "HEAD".into());
+    let mut branches: Vec<String> = refs?
+        .lines()
+        .filter_map(|line| {
+            let (reference, sym) = line.split_once('\t').unwrap_or((line, ""));
+            (sym.is_empty() && !reference.is_empty()).then(|| reference.to_owned())
+        })
+        .collect();
     if head != "HEAD" && !branches.contains(&head) {
         ensure!(
             selected.is_some() || !branches.is_empty(),
@@ -403,18 +472,8 @@ pub fn open_branch(path: &Path, n: usize, selected: Option<&str>) -> Result<Repo
     } else {
         branch_label(&reference).to_string()
     };
-    let user = git(&root, &["config", "user.name"]).unwrap_or_default();
-    let log = git(
-        &root,
-        &[
-            "log",
-            "--no-show-signature",
-            &format!("-n{}", n.clamp(5, 200)),
-            "--format=%H%x1f%h%x1f%an · %ar%x1f%s",
-            &reference,
-            "--",
-        ],
-    )?;
+    let user = user.unwrap_or_default();
+    let log = log?;
     let commits: Vec<_> = log
         .lines()
         .filter_map(|l| {
@@ -428,7 +487,6 @@ pub fn open_branch(path: &Path, n: usize, selected: Option<&str>) -> Result<Repo
         })
         .collect();
     ensure!(!commits.is_empty(), "No commits found.");
-    let outputs_ignored = outputs_ignored(&root, &commits[0].hash).unwrap_or(false);
     Ok(Repo {
         reference,
         branches,
@@ -436,7 +494,6 @@ pub fn open_branch(path: &Path, n: usize, selected: Option<&str>) -> Result<Repo
         branch,
         user,
         commits,
-        outputs_ignored,
     })
 }
 /// Revalidate a frozen selection immediately before review and before each write.
@@ -764,7 +821,8 @@ mod tests {
         let head = git(dir, &["rev-parse", "HEAD"])?;
         let direct = outputs_ignored(dir, &head)?;
         assert_eq!(direct, outputs_ignored(dir, &head)?);
-        assert_eq!(open(dir, 30)?.outputs_ignored, direct);
+        assert_eq!(cached_outputs_ignored(dir, &head), Some(direct));
+        let _ = open(dir, 30)?;
         Ok(direct)
     }
     #[test]
@@ -844,7 +902,50 @@ mod tests {
         let second = git(dir, &["rev-parse", "HEAD"])?;
         assert!(outputs_ignored(dir, &second)?);
         assert!(!outputs_ignored(dir, &first)?);
-        assert!(open(dir, 30)?.outputs_ignored);
+        let _ = open(dir, 30)?;
+        Ok(())
+    }
+    #[test]
+    fn tracked_outputs_are_not_treated_as_gitignored() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        git(dir, &["init", "-q", "-b", "main"])?;
+        let commit = |message: &str| -> Result<String> {
+            git(
+                dir,
+                &[
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.org",
+                    "-c",
+                    "commit.gpgSign=false",
+                    "commit",
+                    "-qm",
+                    message,
+                ],
+            )?;
+            git(dir, &["rev-parse", "HEAD"])
+        };
+        fs::write(dir.join(".gitignore"), "dist/\n")?;
+        fs::write(dir.join("README.md"), "readme")?;
+        git(dir, &["add", "."])?;
+        let ignored = commit("ignore dist")?;
+        assert!(outputs_ignored(dir, &ignored)?);
+        fs::create_dir_all(dir.join("dist"))?;
+        fs::write(dir.join("dist/app.js"), "committed output")?;
+        git(dir, &["add", "-f", "dist/app.js"])?;
+        let tracked = commit("keep dist in git")?;
+        assert!(!outputs_ignored(dir, &tracked)?);
+        fs::write(dir.join(".gitignore"), "build/\n")?;
+        git(dir, &["add", ".gitignore"])?;
+        let build_ignored = commit("ignore build")?;
+        assert!(outputs_ignored(dir, &build_ignored)?);
+        fs::create_dir_all(dir.join("build"))?;
+        fs::write(dir.join("build/out.js"), "committed build output")?;
+        git(dir, &["add", "-f", "build/out.js"])?;
+        let build_tracked = commit("keep build in git")?;
+        assert!(!outputs_ignored(dir, &build_tracked)?);
         Ok(())
     }
 }
