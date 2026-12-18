@@ -35,7 +35,7 @@ Release builds self-update from GitHub Releases. Extend `src/update.rs` and the 
 
 ### Runtime behavior
 
-- `update::VERSION` is `DEPLOYMENT_LOG_VERSION` when set, otherwise `CARGO_PKG_VERSION` (currently `0.3.1`). `build.rs` forwards a non-empty `DEPLOYMENT_LOG_VERSION`; CI sets it to the tag name on `v*` tag builds (`v1.2.3` becomes `1.2.3`) and to an empty string on branch/PR builds, which falls back to the Cargo version.
+- `update::VERSION` is `DEPLOYMENT_LOG_VERSION` when set, otherwise `CARGO_PKG_VERSION` (currently `0.3.2`). `build.rs` forwards a non-empty `DEPLOYMENT_LOG_VERSION`; CI sets it to the tag name on `v*` tag builds (`v1.2.3` becomes `1.2.3`) and to an empty string on branch/PR builds, which falls back to the Cargo version.
 - `Desk::new` calls `start_auto_update`. When `update::install_enabled()` is true, it checks at launch and then every `update::CHECK_INTERVAL` (6 hours) while the app is open. The loop stops once a version is staged (`Ready`) or an install attempt fails with a version (`Failed { version: Some(..) }`); check failures (`Failed { version: None, .. }`) keep retrying each interval.
 - `install_enabled()` is true in release builds, and in development builds only when `DEPLOYMENT_LOG_ALLOW_DEV_UPDATE` is set non-empty. Without it, development builds skip the auto loop; the manual Connection → "Check for updates" button still checks but stops at `Available` (shows version and release page, never installs). Setting `DEPLOYMENT_LOG_ALLOW_DEV_UPDATE=1` lets a `cargo run` dev binary be replaced by the downloaded release asset, so use it only when that is intended.
 - Manual check (`Action::CheckUpdate`) saves a non-empty token field first and is ignored while `Checking`, `Installing` or `Ready`. `Action::Restart` calls `update::restart()` (spawns the current exe with the same args except `--browse`, `CREATE_NO_WINDOW` on Windows) and then quits.
@@ -61,8 +61,8 @@ Release builds self-update from GitHub Releases. Extend `src/update.rs` and the 
 
 ### Releases
 
-- Version is kept in `Cargo.toml`, `Cargo.lock` and `packaging/Info.plist` (currently all `0.3.1`). For the next version bump those files together; refresh `Cargo.lock` with a non-`--locked` cargo command once, then return to `--locked`. CI overrides the macOS bundle version from the tag (or Cargo.toml for non-tag builds) and embeds the tag version in tag builds.
-- Publish with `git tag v0.3.2 && git push origin v0.3.2`. Tags must start with `v` and parse as a version. The `release` job waits for all three builds, downloads artifacts, renames the Windows exe to `deployment-log-windows-x64.exe`, generates `SHA256SUMS.txt`, and creates or updates (uploads with `--clobber`) the GitHub Release. Hyphenated tags are marked prerelease.
+- Version is kept in `Cargo.toml`, `Cargo.lock` and `packaging/Info.plist` (currently all `0.3.2`). For the next version bump those files together; refresh `Cargo.lock` with a non-`--locked` cargo command once, then return to `--locked`. CI overrides the macOS bundle version from the tag (or Cargo.toml for non-tag builds) and embeds the tag version in tag builds.
+- Publish with `git tag v0.3.3 && git push origin v0.3.3`. Tags must start with `v` and parse as a version. The `release` job waits for all three builds, downloads artifacts, renames the Windows exe to `deployment-log-windows-x64.exe`, generates `SHA256SUMS.txt`, and creates or updates (uploads with `--clobber`) the GitHub Release. Hyphenated tags are marked prerelease.
 - Builds before 0.2.0 have no updater, so one manual install of a 0.3.0+ build is required before auto-updates work; later releases install automatically. A live check before any release is published correctly reports "No published release was found…".
 
 ## Background / tray
