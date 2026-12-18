@@ -1,6 +1,6 @@
 [package]
 name = "deployment-log"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2024"
 
 [dependencies]
@@ -16,13 +16,18 @@ chrono = "0.4"
 rfd = "0.15"
 dirs = "6"
 reqwest = {version="0.12",features=["blocking","json"]}
+sha2 = "0.10"
 [target.'cfg(windows)'.dependencies]
 keyring = {version="3",features=["windows-native"]}
+windows = {version="0.62",features=["Data_Xml_Dom","Foundation","UI_Notifications","Win32_System_Com"]}
+windows-registry = "0.6"
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui = {version='0.2.2',features=['runtime_shaders']}
 keyring = {version='3',features=['apple-native']}
+mac-notification-sys = "0.6"
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = {version="3",features=["sync-secret-service","crypto-rust"]}
+notify-rust = {version="4",default-features=false,features=["z"]}
 
 [profile.dev]
 debug = 0

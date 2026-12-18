@@ -31,6 +31,8 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: 0
+      # Tag builds (v1.2.3) report that version to the in-app updater.
+      DEPLOYMENT_LOG_VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -70,6 +72,12 @@ jobs:
           cp target/release/deployment-log "$app/Contents/MacOS/"
           cp packaging/Info.plist "$app/Contents/"
           cp packaging/icon.icns "$app/Contents/Resources/icon.icns"
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          if [[ "$GITHUB_REF_TYPE" == "tag" && "$GITHUB_REF_NAME" == v* ]]; then
+            version="${GITHUB_REF_NAME#v}"
+          fi
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" "$app/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${{ github.run_number }}" "$app/Contents/Info.plist"
           plutil -lint "$app/Contents/Info.plist"
           codesign --force --sign - "$app"
           tar -czf artifacts/deployment-log-macos-arm64.tar.gz "$app" README.md
@@ -79,3 +87,38 @@ jobs:
           path: artifacts/
           if-no-files-found: error
           retention-days: 14
+
+  release:
+    name: Publish GitHub release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Assemble release files and checksums
+        run: |
+          mkdir release
+          cp artifacts/deployment-log-windows-x64/deployment-log.exe release/deployment-log-windows-x64.exe
+          cp artifacts/deployment-log-macos-arm64/deployment-log-macos-arm64.tar.gz release/
+          cp artifacts/deployment-log-linux-x64/deployment-log-linux-x64.tar.gz release/
+          cd release
+          sha256sum deployment-log-windows-x64.exe deployment-log-macos-arm64.tar.gz deployment-log-linux-x64.tar.gz > SHA256SUMS.txt
+      - name: Create or update release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          flags=()
+          case "$tag" in
+            *-*) flags+=(--prerelease) ;;
+          esac
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" release/* --clobber
+          else
+            gh release create "$tag" release/* --title "Deployment Log ${tag#v}" --generate-notes --verify-tag "${flags[@]}"
+          fi

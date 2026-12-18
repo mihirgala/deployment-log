@@ -21,6 +21,9 @@ pub struct Settings {
     pub sides: String,
     pub count: usize,
     pub defaults: std::collections::BTreeMap<PathBuf, [String; 3]>,
+    pub deployer_mode: bool,
+    pub notify_name: String,
+    pub dismissed: std::collections::BTreeSet<String>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -32,6 +35,9 @@ impl Default for Settings {
             sides: "Frontend, Backend".into(),
             count: 30,
             defaults: Default::default(),
+            deployer_mode: false,
+            notify_name: String::new(),
+            dismissed: Default::default(),
         }
     }
 }
@@ -132,6 +138,88 @@ pub fn last(url: &str, project: &str, env: &str) -> Result<Value> {
         url,
         json!({"action":"lastCommit","project":project,"environment":env}),
     )
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct PendingRow {
+    #[serde(default)]
+    pub sheet: String,
+    #[serde(default)]
+    pub row: u32,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub project: String,
+    #[serde(default)]
+    pub environment: String,
+    #[serde(default)]
+    pub branch: String,
+    #[serde(rename = "commitId", default)]
+    pub commit_id: String,
+    #[serde(rename = "deployerName", default)]
+    pub deployer_name: String,
+    #[serde(rename = "deployedStatus", default)]
+    pub deployed_status: String,
+    #[serde(rename = "checkStatus", default)]
+    pub check_status: String,
+    #[serde(rename = "deployerComments", default)]
+    pub deployer_comments: String,
+    #[serde(rename = "requestDate", default)]
+    pub request_date: String,
+    #[serde(rename = "toBeDeployedOn", default)]
+    pub to_be_deployed_on: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatusUpdate {
+    pub deployed_status: String,
+    pub check_status: String,
+}
+
+pub fn pending_payload() -> Value {
+    json!({"action":"pending"})
+}
+pub fn mark_deployed_payload(row: &PendingRow) -> Value {
+    json!({
+        "action": "markDeployed",
+        "sheet": row.sheet,
+        "row": row.row,
+        "project": row.project,
+        "commitId": row.commit_id
+    })
+}
+pub fn mark_checked_payload(row: &PendingRow) -> Value {
+    json!({
+        "action": "markChecked",
+        "sheet": row.sheet,
+        "row": row.row,
+        "project": row.project,
+        "commitId": row.commit_id
+    })
+}
+fn status_from(value: &Value) -> StatusUpdate {
+    StatusUpdate {
+        deployed_status: value["deployedStatus"]
+            .as_str()
+            .unwrap_or("ToDo")
+            .to_string(),
+        check_status: value["checkStatus"].as_str().unwrap_or("ToDo").to_string(),
+    }
+}
+pub fn pending(url: &str) -> Result<Vec<PendingRow>> {
+    let value = call(url, pending_payload())?;
+    let rows = value.get("rows").cloned().unwrap_or_else(|| json!([]));
+    let rows: Vec<PendingRow> =
+        serde_json::from_value(rows).context("Unexpected pending deployment response.")?;
+    Ok(rows)
+}
+pub fn mark_deployed(url: &str, row: &PendingRow) -> Result<StatusUpdate> {
+    let value = call(url, mark_deployed_payload(row))?;
+    Ok(status_from(&value))
+}
+pub fn mark_checked(url: &str, row: &PendingRow) -> Result<StatusUpdate> {
+    let value = call(url, mark_checked_payload(row))?;
+    Ok(status_from(&value))
 }
 pub fn date(s: &str) -> Result<String> {
     let today = Local::now().date_naive();
@@ -677,6 +765,80 @@ mod tests {
         let body = log_payload(record.clone(), false);
         assert_eq!(body, json!({"action":"log","force":false,"record":record}));
         assert_eq!(log_payload(record, true)["force"], true);
+    }
+    #[test]
+    fn notification_contract() {
+        assert_eq!(pending_payload(), json!({"action": "pending"}));
+        let row: PendingRow = serde_json::from_value(json!({
+            "sheet": "Dec'26",
+            "row": 2,
+            "project": "Web",
+            "branch": "main",
+            "commitId": "abc1234",
+            "deployerName": "Mihir Gala",
+            "deployerComments": "QA checked",
+            "requestDate": "2026-12-18",
+            "toBeDeployedOn": "2026-12-19",
+            "deployedStatus": "Done",
+            "checkStatus": "ToDo"
+        }))
+        .unwrap();
+        assert_eq!(row.sheet, "Dec'26");
+        assert_eq!(row.row, 2);
+        assert_eq!(row.commit_id, "abc1234");
+        assert_eq!(row.deployer_name, "Mihir Gala");
+        assert_eq!(row.deployer_comments, "QA checked");
+        assert_eq!(row.deployed_status, "Done");
+        assert_eq!(row.check_status, "ToDo");
+        assert_eq!(
+            mark_deployed_payload(&row),
+            json!({
+                "action": "markDeployed",
+                "sheet": "Dec'26",
+                "row": 2,
+                "project": "Web",
+                "commitId": "abc1234"
+            })
+        );
+        assert_eq!(mark_checked_payload(&row)["action"], "markChecked");
+        assert_eq!(
+            status_from(&json!({"deployedStatus": "Done", "checkStatus": "ToDo"})),
+            StatusUpdate {
+                deployed_status: "Done".into(),
+                check_status: "ToDo".into()
+            }
+        );
+        assert_eq!(
+            status_from(&json!({})),
+            StatusUpdate {
+                deployed_status: "ToDo".into(),
+                check_status: "ToDo".into()
+            }
+        );
+    }
+    #[test]
+    fn settings_default_new_fields_and_keep_dismissed() -> Result<()> {
+        let old: Settings = serde_json::from_value(json!({
+            "url": "https://script.google.com/macros/s/test-id/exec",
+            "count": 12
+        }))?;
+        assert_eq!(old.count, 12);
+        assert!(!old.deployer_mode);
+        assert!(old.notify_name.is_empty());
+        assert!(old.dismissed.is_empty());
+        let saved = json!({
+            "deployer_mode": true,
+            "notify_name": "Mihir Gala",
+            "dismissed": ["deploy:Dec'26:2:abc1234", "check:Dec'26:2:abc1234"]
+        });
+        let restored: Settings = serde_json::from_value(saved)?;
+        assert!(restored.deployer_mode);
+        assert_eq!(restored.notify_name, "Mihir Gala");
+        assert!(restored.dismissed.contains("deploy:Dec'26:2:abc1234"));
+        assert!(restored.dismissed.contains("check:Dec'26:2:abc1234"));
+        let round_trip: Settings = serde_json::from_slice(&serde_json::to_vec_pretty(&restored)?)?;
+        assert_eq!(round_trip.dismissed, restored.dismissed);
+        Ok(())
     }
     #[test]
     fn git_workflow() -> Result<()> {

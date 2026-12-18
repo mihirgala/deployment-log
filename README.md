@@ -12,6 +12,11 @@ Run deployment-log.exe on Windows x64 with Git on PATH and the Visual C++ x64 ru
 4. Open Connection and enter the team's trusted Apps Script URL (https://script.google.com/macros/s/DEPLOYMENT_ID/exec) and team key. Save & test stores both and sends a lastCommit lookup with an empty project and environment. Back returns to the form. You can customize the option lists and history length here.
 5. Review again. The client sends the project and environment with the team key to look up the previous commit. If the previous ID is available locally and differs, the suggestion covers changes since that commit. Otherwise it checks just the selected commit. Install packages is suggested as Yes when package.json, a manifest or any lockfile changed, including nested paths and files such as yarn.lock, pnpm-lock.yaml, package-lock.json, bun.lockb, bun.lock, npm-shrinkwrap.json or any *.lock file. Verify the suggestion and override it as needed. Push warnings rely on local remote-tracking branches, which may be stale.
 6. Log deployment sends the record to the web app. Log anyway acknowledges a push warning. A reported duplicate requires a separate Add duplicate anyway action. If the request times out, check the sheet before retrying. The server chooses the tab and row.
+7. After a deployment is logged, the rest of the app stays usable without pressing New record first. Selecting another repository, commit, branch, folder, Rescan or Refresh works immediately; leaving the success panel this way clears the environment, build-on-server, date and notes for the next record while keeping the project, deployer and side. Connection can also be opened and closed without clearing the record.
+
+## Deployer mode and notifications
+
+Turn on **Deployer mode** in the header to be notified of new deployment requests. Each request raises a persistent system notification with a **Deployed** button, and the request also appears under the bell icon in the app. On Windows these are reminder toasts, on Linux freedesktop notifications (resident, no timeout, with action buttons) and on macOS user notifications (set the app's notification style to Alerts in System Settings to see the buttons; macOS toasts cannot be withdrawn programmatically). Dismissing the system notification only hides that toast; the bell keeps the item until you dismiss it in the app or mark it done. When a request is marked deployed, the person who logged it is notified and can mark it **Checked** from the bell.
 
 ## Local storage and development
 
@@ -22,6 +27,14 @@ Build from the source folder with Rust MSVC, Visual Studio C++ Build Tools and a
 ## Desktop builds
 
 GitHub Actions builds and tests Windows x64, macOS on Apple silicon and Linux x64 on pushes to main, version tags, pull requests and manual runs. Download the appropriate artifact from a successful run within 14 days. Extract the inner tar archive on Linux and macOS to preserve executable permissions. The macOS app uses an ad hoc signature and is not notarized. Windows binaries are unsigned. Linux needs a graphical desktop, Vulkan drivers, a Secret Service provider and a file chooser portal. All platforms require Git on PATH.
+
+Pushing a version tag such as `v0.2.1` also publishes a GitHub Release with `deployment-log-windows-x64.exe`, `deployment-log-macos-arm64.tar.gz`, `deployment-log-linux-x64.tar.gz` and `SHA256SUMS.txt`. Tag builds report the tag version to the updater; other builds use the version in Cargo.toml (currently 0.2.0). Tags containing a hyphen are published as prereleases and are not offered as automatic updates. Install a build containing the updater once manually, for example the v0.2.0 release; later releases install automatically.
+
+## Auto update
+
+Release builds check GitHub Releases shortly after launch and every six hours, download the asset for the current platform, verify its SHA-256 checksum and stage it over the running app. The header shows Updating and then Restart for vX.Y.Z; restarting launches the new version, and skipping the restart still starts the new version next launch. When restarting, the app keeps its arguments except --browse. On Windows the previous executable is kept as deployment-log.exe.old until the next launch; on macOS the app bundle is replaced and re-signed ad hoc, so the app must be in a folder you can write to. Linux replaces the executable in place. Connection shows the app version, update status and a Check for updates button. Development builds (cargo run) only check and show the available version, unless DEPLOYMENT_LOG_ALLOW_DEV_UPDATE=1 is set.
+
+The GitHub repository is public, so update checks work without any token. If a token is available (Connection → GitHub token, DEPLOYMENT_LOG_UPDATE_TOKEN, GITHUB_TOKEN, GH_TOKEN or `gh auth token`) it is tried first, and the app falls back to an anonymous request, so a stale token never blocks updates. An update only installs when the latest published release is newer than the running version.
 
 The app reads icons from local HTML links and common favicon, icon and logo paths. It supports JPEG, PNG, ICO, SVG, WebP, GIF and BMP. Missing icons use a folder symbol. It never fetches remote icons. Use Rescan after adding icons.
 

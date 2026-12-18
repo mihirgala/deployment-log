@@ -1,6 +1,8 @@
 #![windows_subsystem = "windows"]
 mod core;
 mod icons;
+mod notify;
+mod update;
 use crate::core::*;
 use gpui_component::{Icon, IconName as I, input::InputEvent};
 use std::path::Path;
@@ -50,6 +52,79 @@ enum Action {
     Sheet,
     New,
     Day(String),
+    CheckUpdate,
+    Restart,
+    ToggleDeployerMode,
+    MarkNotice(String),
+    DismissNotice(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoticeKind {
+    Deploy,
+    Check,
+}
+impl NoticeKind {
+    fn prefix(self) -> &'static str {
+        match self {
+            NoticeKind::Deploy => "deploy",
+            NoticeKind::Check => "check",
+        }
+    }
+}
+#[derive(Clone)]
+struct Notice {
+    key: String,
+    kind: NoticeKind,
+    row: PendingRow,
+}
+fn notice_key(kind: NoticeKind, row: &PendingRow) -> String {
+    format!(
+        "{}:{}:{}:{}",
+        kind.prefix(),
+        row.sheet,
+        row.row,
+        row.commit_id
+    )
+}
+fn normalized_name(value: &str) -> String {
+    value
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+fn status_done(value: &str) -> bool {
+    value.trim().eq_ignore_ascii_case("done")
+}
+fn row_summary(row: &PendingRow) -> String {
+    format!(
+        "{} · {} · {} · {}",
+        row.project, row.environment, row.branch, row.commit_id
+    )
+}
+#[derive(Clone)]
+enum UpdateState {
+    Idle,
+    Checking,
+    UpToDate {
+        latest: String,
+    },
+    Available {
+        version: String,
+        page_url: String,
+    },
+    Installing {
+        version: String,
+    },
+    Ready {
+        version: String,
+    },
+    Failed {
+        version: Option<String>,
+        page_url: Option<String>,
+        error: String,
+    },
 }
 struct Desk {
     cfg: Settings,
@@ -71,6 +146,15 @@ struct Desk {
     drafts: std::collections::HashMap<(PathBuf, String), Draft>,
     build_manual: bool,
     build_serial: u64,
+    update: UpdateState,
+    pending: Vec<PendingRow>,
+    pending_serial: u64,
+    pending_error: Option<String>,
+    notices: Vec<Notice>,
+    notices_open: bool,
+    shown_toasts: std::collections::BTreeSet<String>,
+    notice_busy: std::collections::BTreeSet<String>,
+    notice_errors: std::collections::BTreeMap<String, String>,
 }
 fn choices(s: &str) -> impl Iterator<Item = &str> {
     s.split(',').map(str::trim).filter(|x| !x.is_empty())
@@ -91,6 +175,8 @@ impl Desk {
             "Paste folder path",
             "Find repository…",
             "Find branch…",
+            "Leave blank to keep saved GitHub token",
+            "Your name · check-status notifications",
         ]
         .into_iter()
         .enumerate()
@@ -100,12 +186,13 @@ impl Desk {
                 7 => cfg.environments.clone(),
                 8 => cfg.sides.clone(),
                 9 => cfg.count.to_string(),
+                14 => cfg.notify_name.clone(),
                 _ => String::new(),
             };
             cx.new(|cx| {
                 InputState::new(w, cx)
                     .placeholder(h)
-                    .masked(i == 6)
+                    .masked(i == 6 || i == 13)
                     .default_value(value)
             })
         })
@@ -122,7 +209,7 @@ impl Desk {
             }
         })
         .detach();
-        Self {
+        let mut desk = Self {
             cfg,
             fields,
             repo: None,
@@ -142,7 +229,464 @@ impl Desk {
             drafts: Default::default(),
             build_manual: false,
             build_serial: 0,
+            update: UpdateState::Idle,
+            pending: Vec::new(),
+            pending_serial: 0,
+            pending_error: None,
+            notices: Vec::new(),
+            notices_open: false,
+            shown_toasts: Default::default(),
+            notice_busy: Default::default(),
+            notice_errors: Default::default(),
+        };
+        notify::reset();
+        desk.start_auto_update(cx);
+        desk.start_notification_loop(cx);
+        desk.start_toast_events(cx);
+        desk
+    }
+    fn notification_identity(&self, cx: &App) -> String {
+        let configured = self.cfg.notify_name.trim();
+        if !configured.is_empty() {
+            configured.to_string()
+        } else {
+            self.val(2, cx)
         }
+    }
+    fn start_notification_loop(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                let alive = this.update(cx, |s, cx| s.refresh_pending(cx)).is_ok();
+                if !alive {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(10))
+                    .await;
+            }
+        })
+        .detach();
+    }
+    fn start_toast_events(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(150))
+                    .await;
+                let events = notify::drain();
+                if events.is_empty() {
+                    continue;
+                }
+                let alive = this
+                    .update(cx, |s, cx| {
+                        for event in events {
+                            s.handle_toast_event(event, cx);
+                        }
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+    fn refresh_pending(&mut self, cx: &mut Context<Self>) {
+        let url = self.cfg.url.clone();
+        if url.is_empty() {
+            self.pending.clear();
+            self.pending_error = None;
+            self.sync_notices(cx);
+            return;
+        }
+        self.pending_serial = self.pending_serial.wrapping_add(1);
+        let serial = self.pending_serial;
+        let task = cx.background_executor().spawn(async move { pending(&url) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |s, cx| {
+                if s.pending_serial != serial {
+                    return;
+                }
+                match result {
+                    Ok(rows) => {
+                        s.pending = rows;
+                        s.pending_error = None;
+                    }
+                    Err(error) => s.pending_error = Some(error.to_string()),
+                }
+                s.sync_notices(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn sync_notices(&mut self, cx: &mut Context<Self>) {
+        let identity = normalized_name(&self.notification_identity(cx));
+        let mut desired = Vec::new();
+        for row in &self.pending {
+            let deployed_done = status_done(&row.deployed_status);
+            let check_done = status_done(&row.check_status);
+            if self.cfg.deployer_mode && !deployed_done {
+                let key = notice_key(NoticeKind::Deploy, row);
+                if !self.cfg.dismissed.contains(&key) {
+                    desired.push(Notice {
+                        key,
+                        kind: NoticeKind::Deploy,
+                        row: row.clone(),
+                    });
+                }
+            }
+            if deployed_done
+                && !check_done
+                && !identity.is_empty()
+                && normalized_name(&row.deployer_name) == identity
+            {
+                let key = notice_key(NoticeKind::Check, row);
+                if !self.cfg.dismissed.contains(&key) {
+                    desired.push(Notice {
+                        key,
+                        kind: NoticeKind::Check,
+                        row: row.clone(),
+                    });
+                }
+            }
+        }
+        // Requester check reminders first, then deployer requests; preserve the
+        // server's newest-first order within each group.
+        desired.sort_by_key(|notice| match notice.kind {
+            NoticeKind::Check => 0,
+            NoticeKind::Deploy => 1,
+        });
+        let desired_keys: std::collections::BTreeSet<String> =
+            desired.iter().map(|notice| notice.key.clone()).collect();
+        let stale: Vec<String> = self
+            .shown_toasts
+            .iter()
+            .filter(|key| !desired_keys.contains(*key))
+            .cloned()
+            .collect();
+        for key in stale {
+            notify::remove(&key);
+            self.shown_toasts.remove(&key);
+        }
+        self.notice_errors
+            .retain(|key, _| desired_keys.contains(key));
+        if notify::supported() {
+            for notice in &desired {
+                if self.shown_toasts.contains(&notice.key) {
+                    continue;
+                }
+                let row = &notice.row;
+                let (title, line1, line2, action_label, action) = match notice.kind {
+                    NoticeKind::Deploy => {
+                        let requested = if row.deployer_name.is_empty() {
+                            "Unknown requester".to_string()
+                        } else {
+                            format!("Requested by {}", row.deployer_name)
+                        };
+                        let dates = match (
+                            row.to_be_deployed_on.is_empty(),
+                            row.request_date.is_empty(),
+                        ) {
+                            (false, _) => format!("Deploy on {}", row.to_be_deployed_on),
+                            (true, false) => format!("Requested {}", row.request_date),
+                            (true, true) => String::new(),
+                        };
+                        let line2 = if dates.is_empty() {
+                            requested
+                        } else {
+                            format!("{requested} · {dates}")
+                        };
+                        (
+                            "New deployment request".to_string(),
+                            row_summary(row),
+                            line2,
+                            "Mark as deployed".to_string(),
+                            notify::ToastAction::Deploy,
+                        )
+                    }
+                    NoticeKind::Check => (
+                        "Deployment deployed · check status".to_string(),
+                        row_summary(row),
+                        format!(
+                            "Verify and mark Check Status Done ({} · row {}).",
+                            row.sheet, row.row
+                        ),
+                        "Mark check as done".to_string(),
+                        notify::ToastAction::Check,
+                    ),
+                };
+                if notify::show(notify::ToastContent {
+                    key: notice.key.clone(),
+                    title,
+                    line1,
+                    line2,
+                    action_label,
+                    action,
+                }) {
+                    self.shown_toasts.insert(notice.key.clone());
+                }
+            }
+        }
+        self.notices = desired;
+    }
+    fn handle_toast_event(&mut self, event: notify::ToastEvent, cx: &mut Context<Self>) {
+        match event {
+            notify::ToastEvent::Action { key, action } => {
+                let kind = match action {
+                    notify::ToastAction::Deploy => NoticeKind::Deploy,
+                    notify::ToastAction::Check => NoticeKind::Check,
+                };
+                self.mark_notice(&key, Some(kind), cx);
+            }
+            notify::ToastEvent::Dismissed { .. } => {
+                // Dismissing the Windows toast only hides that system toast.
+                // The in-app bell keeps the notice until it is dismissed here
+                // or marked done.
+            }
+            notify::ToastEvent::Opened { .. } => {
+                cx.activate(true);
+                self.notices_open = true;
+                self.refresh_pending(cx);
+            }
+            notify::ToastEvent::Failed { key, error } => {
+                self.notice_errors
+                    .insert(key, format!("System notification failed: {error}"));
+            }
+        }
+    }
+    fn dismiss_notice(&mut self, key: &str, cx: &mut Context<Self>) {
+        if self.cfg.dismissed.insert(key.to_string())
+            && let Err(error) = self.cfg.save()
+        {
+            self.status = error.to_string();
+        }
+        if self.shown_toasts.remove(key) {
+            notify::remove(key);
+        }
+        self.notice_errors.remove(key);
+        self.sync_notices(cx);
+        cx.notify();
+    }
+    fn toggle_deployer_mode(&mut self, cx: &mut Context<Self>) {
+        self.cfg.deployer_mode = !self.cfg.deployer_mode;
+        if let Err(error) = self.cfg.save() {
+            self.status = error.to_string();
+        }
+        self.sync_notices(cx);
+        self.refresh_pending(cx);
+        cx.notify();
+    }
+    fn mark_notice(&mut self, key: &str, kind_hint: Option<NoticeKind>, cx: &mut Context<Self>) {
+        if self.notice_busy.contains(key) || self.cfg.url.is_empty() {
+            return;
+        }
+        let Some(notice) = self.notices.iter().find(|notice| notice.key == key) else {
+            return;
+        };
+        if kind_hint.is_some_and(|kind| kind != notice.kind) {
+            return;
+        }
+        let kind = notice.kind;
+        let row = notice.row.clone();
+        let url = self.cfg.url.clone();
+        let key = key.to_string();
+        self.notice_busy.insert(key.clone());
+        self.notice_errors.remove(&key);
+        let task_key = key.clone();
+        let task = cx.background_executor().spawn(async move {
+            let result = match kind {
+                NoticeKind::Deploy => mark_deployed(&url, &row),
+                NoticeKind::Check => mark_checked(&url, &row),
+            };
+            (task_key, kind, result)
+        });
+        cx.spawn(async move |this, cx| {
+            let (key, kind, result) = task.await;
+            let _ = this.update(cx, |s, cx| {
+                s.finish_notice_action(&key, kind, result, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+    fn finish_notice_action(
+        &mut self,
+        key: &str,
+        kind: NoticeKind,
+        result: Result<StatusUpdate>,
+        cx: &mut Context<Self>,
+    ) {
+        self.notice_busy.remove(key);
+        match result {
+            Ok(update) => {
+                if let Some(notice) = self.notices.iter().find(|notice| notice.key == key) {
+                    let (sheet, row) = (notice.row.sheet.clone(), notice.row.row);
+                    for pending in &mut self.pending {
+                        if pending.sheet == sheet && pending.row == row {
+                            pending.deployed_status = update.deployed_status.clone();
+                            pending.check_status = update.check_status.clone();
+                        }
+                    }
+                }
+                self.notice_errors.remove(key);
+                if self.shown_toasts.remove(key) {
+                    notify::remove(key);
+                }
+                self.status = match kind {
+                    NoticeKind::Deploy => "Marked Deployed Status as Done.".into(),
+                    NoticeKind::Check => "Marked Check Status as Done.".into(),
+                };
+                self.sync_notices(cx);
+                self.refresh_pending(cx);
+            }
+            Err(error) => {
+                self.notice_errors
+                    .insert(key.to_string(), format!("{error}"));
+                // Refresh in case the row changed; keep the OS toast key marked
+                // as shown so a server outage does not re-toast every 10s.
+                self.refresh_pending(cx);
+            }
+        }
+    }
+    /// Clear submission-specific fields so the next deployment starts fresh.
+    fn start_new_record(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
+        self.success = None;
+        self.picks[0].clear();
+        self.picks[2].clear();
+        self.build_manual = false;
+        self.set(3, date("today")?, w, cx);
+        self.set(4, String::new(), w, cx);
+        self.check_build(cx);
+        Ok(())
+    }
+    fn update_summary(&self) -> String {
+        match &self.update {
+            UpdateState::Idle => {
+                if update::install_enabled() {
+                    "Updates are checked automatically at launch.".into()
+                } else {
+                    "Automatic update installs are off in development builds.".into()
+                }
+            }
+            UpdateState::Checking => "Checking for updates…".into(),
+            UpdateState::UpToDate { latest } => {
+                format!("Up to date. Latest release is v{latest}.")
+            }
+            UpdateState::Available { version, page_url } => format!(
+                "Version v{version} is available from {page_url}. Automatic installs are off in development builds."
+            ),
+            UpdateState::Installing { version } => {
+                format!("Downloading and installing v{version}…")
+            }
+            UpdateState::Ready { version } => format!(
+                "Version v{version} is installed and will start automatically next launch. Restart to use it now."
+            ),
+            UpdateState::Failed {
+                version,
+                page_url,
+                error,
+            } => match (version, page_url) {
+                (Some(v), Some(url)) => {
+                    format!("Update to v{v} failed: {error} Download it manually from {url}")
+                }
+                (Some(v), None) => format!("Update to v{v} failed: {error}"),
+                _ => format!("Update check failed: {error}"),
+            },
+        }
+    }
+    fn update_chip(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        match &self.update {
+            UpdateState::Installing { version } => Some(
+                row()
+                    .flex_none()
+                    .child(Icon::new(I::LoaderCircle).size(px(14.)))
+                    .child(label(&format!("Updating to v{version}…")).text_xs())
+                    .into_any_element(),
+            ),
+            UpdateState::Ready { version } => Some(
+                self.btn(
+                    "restart-update",
+                    format!("Restart for v{version}"),
+                    Action::Restart,
+                    true,
+                    cx,
+                )
+                .into_any_element(),
+            ),
+            UpdateState::Available { version, .. } => Some(
+                label(&format!("Update v{version} available"))
+                    .text_xs()
+                    .flex_none()
+                    .into_any_element(),
+            ),
+            _ => None,
+        }
+    }
+    fn check_for_updates(&mut self, cx: &mut Context<Self>) {
+        if !matches!(
+            self.update,
+            UpdateState::Idle
+                | UpdateState::UpToDate { .. }
+                | UpdateState::Available { .. }
+                | UpdateState::Failed { .. }
+        ) {
+            return;
+        }
+        self.update = UpdateState::Checking;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            run_update(this, cx).await;
+        })
+        .detach();
+    }
+    fn start_auto_update(&mut self, cx: &mut Context<Self>) {
+        if !update::install_enabled() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            loop {
+                let proceed = this
+                    .update(cx, |s, cx| {
+                        if !matches!(
+                            s.update,
+                            UpdateState::Idle
+                                | UpdateState::UpToDate { .. }
+                                | UpdateState::Failed { .. }
+                        ) {
+                            return false;
+                        }
+                        s.update = UpdateState::Checking;
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !proceed {
+                    break;
+                }
+                run_update(this.clone(), cx).await;
+                let stop = this
+                    .update(cx, |s, _| {
+                        matches!(
+                            s.update,
+                            UpdateState::Ready { .. }
+                                | UpdateState::Failed {
+                                    version: Some(_),
+                                    ..
+                                }
+                        )
+                    })
+                    .unwrap_or(true);
+                if stop {
+                    break;
+                }
+                cx.background_executor().timer(update::CHECK_INTERVAL).await;
+            }
+        })
+        .detach();
     }
     fn set(&self, i: usize, v: String, w: &mut Window, cx: &mut Context<Self>) {
         self.fields[i].update(cx, |s, cx| s.set_value(v, w, cx))
@@ -341,12 +885,15 @@ impl Desk {
                 self.review = None;
                 self.success = None;
                 self.cfg.save()?;
+                self.sync_notices(cx);
+                self.refresh_pending(cx);
             }
             Done::Checked(r) => self.review = Some(r),
             Done::Logged(v) => {
                 if v["ok"] == true {
                     self.success = Some(v);
-                    self.review = None
+                    self.review = None;
+                    self.refresh_pending(cx);
                 } else {
                     let d = &v["duplicate"];
                     self.review.as_mut().unwrap().duplicate = Some(format!(
@@ -361,9 +908,9 @@ impl Desk {
     }
     fn act(&mut self, a: Action, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
         if self.busy
-            || (self.loading.is_some() && !matches!(a, Action::Load(_)))
+            || (self.loading.is_some() && !matches!(a, Action::Load(_) | Action::Restart))
             || (matches!(a, Action::Browse | Action::OpenPath)
-                && (self.settings || self.success.is_some() || self.review.is_some()))
+                && (self.settings || self.review.is_some()))
         {
             return Ok(());
         }
@@ -407,6 +954,9 @@ impl Desk {
                     Action::Load(p) => (p, None),
                     _ => unreachable!(),
                 };
+                if self.success.is_some() {
+                    self.start_new_record(w, cx)?;
+                }
                 self.picking_branch = None;
                 let n = self.cfg.count;
                 self.serial += 1;
@@ -446,6 +996,9 @@ impl Desk {
                 .detach()
             }
             Action::Choose(i) => {
+                if self.success.is_some() {
+                    self.start_new_record(w, cx)?;
+                }
                 self.selected = i;
                 self.missing_hash = None;
                 if !self.build_manual {
@@ -479,6 +1032,8 @@ impl Desk {
                 {
                     self.set(i + 5, v, w, cx)
                 }
+                self.set(13, String::new(), w, cx);
+                self.set(14, self.cfg.notify_name.clone(), w, cx);
             }
             Action::Back => {
                 self.settings = false;
@@ -492,6 +1047,7 @@ impl Desk {
                 let env = self.val(7, cx);
                 let sides = self.val(8, cx);
                 let n = self.val(9, cx).parse::<usize>().unwrap_or(0);
+                let notify_name = self.val(14, cx);
                 ensure!(
                     (5..=200).contains(&n)
                         && choices(&env).next().is_some()
@@ -507,11 +1063,19 @@ impl Desk {
                     )
                 }
                 self.set(6, String::new(), w, cx);
+                let update_token = self.val(13, cx);
+                if !update_token.is_empty() {
+                    update::save_token(&update_token)?;
+                    self.set(13, String::new(), w, cx);
+                }
                 self.cfg.url = url.clone();
                 self.cfg.environments = env;
                 self.cfg.sides = sides;
                 self.cfg.count = n;
+                self.cfg.notify_name = notify_name;
                 self.cfg.save()?;
+                self.sync_notices(cx);
+                self.refresh_pending(cx);
                 for (i, list) in [&self.cfg.environments, &self.cfg.sides]
                     .into_iter()
                     .enumerate()
@@ -609,15 +1173,22 @@ impl Desk {
                 );
                 cx.open_url(url)
             }
-            Action::New => {
-                self.success = None;
-                self.picks[0].clear();
-                self.picks[2].clear();
-                self.build_manual = false;
-                self.set(3, date("today")?, w, cx);
-                self.set(4, String::new(), w, cx);
-                self.check_build(cx);
+            Action::New => self.start_new_record(w, cx)?,
+            Action::CheckUpdate => {
+                let token = self.val(13, cx);
+                if !token.is_empty() {
+                    update::save_token(&token)?;
+                    self.set(13, String::new(), w, cx);
+                }
+                self.check_for_updates(cx);
             }
+            Action::Restart => {
+                update::restart()?;
+                cx.quit();
+            }
+            Action::ToggleDeployerMode => self.toggle_deployer_mode(cx),
+            Action::MarkNotice(key) => self.mark_notice(&key, None, cx),
+            Action::DismissNotice(key) => self.dismiss_notice(&key, cx),
         }
         Ok(())
     }
@@ -636,6 +1207,11 @@ impl Desk {
             Action::Load(_) | Action::Branch(_, _) => Some(I::Redo2),
             Action::Sheet => Some(I::ExternalLink),
             Action::Submit => Some(I::Check),
+            Action::Restart => Some(I::ArrowUp),
+            Action::CheckUpdate => Some(I::Redo2),
+            Action::ToggleDeployerMode => Some(I::Bell),
+            Action::MarkNotice(_) => Some(I::Check),
+            Action::DismissNotice(_) => Some(I::Close),
             Action::Pick(_, _) if on => Some(I::Check),
             _ => None,
         };
@@ -674,6 +1250,9 @@ impl Desk {
             .when_some(icon, |b, i| b.child(Icon::new(i).size(px(15.))))
             .child(label.into())
             .on_click(cx.listener(move |s, _, w, cx| {
+                if !matches!(&a, Action::MarkNotice(_) | Action::DismissNotice(_)) {
+                    s.notices_open = false;
+                }
                 if let Err(e) = s.act(a.clone(), w, cx) {
                     s.status = e.to_string()
                 }
@@ -726,12 +1305,7 @@ impl Desk {
                 )
                 .child(Icon::new(I::ChevronsUpDown).size(px(14.))),
         );
-        if self.settings
-            || self.review.is_some()
-            || self.success.is_some()
-            || self.busy
-            || self.loading.is_some()
-        {
+        if self.settings || self.review.is_some() || self.busy || self.loading.is_some() {
             return trigger.into_any_element();
         }
         let open = self.picking_branch == Some(id);
@@ -825,9 +1399,27 @@ impl Desk {
     fn panel(&self, cx: &Context<Self>) -> Div {
         let base = col().gap_4().w_full();
         if self.settings {
+            let (check_label, check_action) = match &self.update {
+                UpdateState::Ready { version } => {
+                    (format!("Restart for v{version}"), Action::Restart)
+                }
+                UpdateState::Checking => ("Checking…".to_string(), Action::CheckUpdate),
+                UpdateState::Installing { version } => {
+                    (format!("Installing v{version}…"), Action::CheckUpdate)
+                }
+                _ => ("Check for updates".to_string(), Action::CheckUpdate),
+            };
             return base.child(title("Connection")).child(label("Use your team’s Google Apps Script deployment. The key is stored in your system credential manager."))
  .child(self.field(5,"Web app URL")).child(self.field(6,"Team key")).child(self.field(7,"Environments · comma separated")).child(self.field(8,"Application sides · comma separated")).child(self.field(9,"Recent commits · 5 to 200, applied on refresh"))
- .child(row().child(self.btn("test","Save & test",Action::Test,true,cx)).child(self.btn("save","Save",Action::Save,false,cx)).child(self.btn("back","Back",Action::Back,false,cx)));
+ .child(self.field(14,"Your name · check-status notifications"))
+ .child(label("Optional. Leave blank to use the Deployer field in the new-deployment form. Rows whose Deployer Name matches get a check reminder once Deployed Status is Done."))
+ .when_some(self.pending_error.as_ref(), |b, error| b.child(warn(&format!("Notification sync failed: {error}"))))
+ .child(row().child(self.btn("test","Save & test",Action::Test,true,cx)).child(self.btn("save","Save",Action::Save,false,cx)).child(self.btn("back","Back",Action::Back,false,cx)))
+ .child(div().h(px(1.)).bg(rgb(LINE)))
+ .child(caption(&format!("Application updates · version {}", update::VERSION)))
+ .child(label(&self.update_summary()))
+ .child(self.field(13, "GitHub token · optional, for private release checks"))
+ .child(row().child(self.btn("check-updates", check_label, check_action, false, cx)));
         }
         if let Some(v) = &self.success {
             return base
@@ -986,6 +1578,438 @@ impl Desk {
                 b.child(self.btn("start", "Choose folder", Action::Browse, true, cx))
             })
     }
+    fn notification_bell(&self, cx: &Context<Self>) -> Stateful<Div> {
+        let count = self.notices.len();
+        let open = self.notices_open;
+        let has_notices = count > 0;
+        row()
+            .id("notification-bell")
+            .flex_none()
+            .relative()
+            .justify_center()
+            .size(px(34.))
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(if open {
+                0x65656d
+            } else if has_notices {
+                0x4a4331
+            } else {
+                0x343438
+            }))
+            .bg(rgb(if open { 0x303034 } else { 0x151517 }))
+            .text_color(rgb(if has_notices { 0xfafafa } else { 0xa1a1aa }))
+            .cursor_pointer()
+            .hover(|x| x.bg(rgb(0x27272a)))
+            .child(Icon::new(I::Bell).size(px(16.)))
+            .when(has_notices, |b| {
+                b.child(
+                    div()
+                        .absolute()
+                        .top(px(-5.))
+                        .right(px(-5.))
+                        .min_w(px(17.))
+                        .h(px(17.))
+                        .px_1()
+                        .rounded_full()
+                        .bg(rgb(0xfbbf24))
+                        .border_1()
+                        .border_color(rgb(0x151517))
+                        .text_color(rgb(0x241a04))
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(if count > 9 {
+                            "9+".to_string()
+                        } else {
+                            count.to_string()
+                        }),
+                )
+            })
+            .on_click(cx.listener(|s, _, _, cx| {
+                s.notices_open = !s.notices_open;
+                cx.notify();
+            }))
+    }
+    fn notifications_overlay(&self, cx: &Context<Self>) -> Div {
+        div()
+            .absolute()
+            .inset_0()
+            .child(
+                div()
+                    .id("notifications-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|s, _, _, cx| {
+                            s.notices_open = false;
+                            cx.notify();
+                        }),
+                    ),
+            )
+            .child(self.notifications_panel(cx))
+    }
+    fn notifications_panel(&self, cx: &Context<Self>) -> Stateful<Div> {
+        let count = self.notices.len();
+        let mut list = col()
+            .id("notifications-list")
+            .p_3()
+            .gap_2()
+            .max_h(px(440.))
+            .overflow_y_scroll();
+        if self.notices.is_empty() {
+            list = list.child(
+                col()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .px_4()
+                    .py_8()
+                    .child(
+                        row()
+                            .justify_center()
+                            .size(px(42.))
+                            .rounded_full()
+                            .bg(rgb(0x1b1b21))
+                            .border_1()
+                            .border_color(rgb(0x2e2e37))
+                            .child(Icon::new(I::Bell).size(px(18.)).text_color(rgb(0x8b8b98))),
+                    )
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xe4e4e7))
+                            .child("You're all caught up"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x8b8b98))
+                            .text_center()
+                            .child(
+                                "New deployment requests and check reminders will show up here.",
+                            ),
+                    ),
+            );
+        } else {
+            for notice in &self.notices {
+                list = list.child(self.notification_card(notice, cx));
+            }
+        }
+        col()
+            .id("notifications-panel")
+            .absolute()
+            .top(px(66.))
+            .right(px(20.))
+            .w(px(560.))
+            .max_h(px(520.))
+            .occlude()
+            .overflow_hidden()
+            .rounded_xl()
+            .bg(rgb(0x121216))
+            .border_1()
+            .border_color(rgb(0x2e2e37))
+            .shadow_lg()
+            .child(
+                row()
+                    .flex_none()
+                    .px_4()
+                    .py_3()
+                    .gap_2()
+                    .border_b_1()
+                    .border_color(rgb(0x24242a))
+                    .child(
+                        row()
+                            .flex_none()
+                            .justify_center()
+                            .size(px(26.))
+                            .rounded_md()
+                            .bg(rgb(0x1c1c22))
+                            .border_1()
+                            .border_color(rgb(0x2e2e37))
+                            .child(Icon::new(I::Bell).size(px(13.)).text_color(rgb(0xe4e4e7))),
+                    )
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xfafafa))
+                            .child("Notifications"),
+                    )
+                    .when(count > 0, |b| {
+                        b.child(
+                            div()
+                                .flex_none()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .rounded_full()
+                                .px_2()
+                                .py_0p5()
+                                .bg(rgb(0x24242b))
+                                .text_color(rgb(0xc4c4cc))
+                                .child(format!("{count} pending")),
+                        )
+                    })
+                    .child(div().flex_1())
+                    .child(
+                        row()
+                            .id("notifications-close")
+                            .flex_none()
+                            .justify_center()
+                            .size(px(26.))
+                            .rounded_md()
+                            .cursor_pointer()
+                            .hover(|x| x.bg(rgb(0x24242b)))
+                            .child(Icon::new(I::Close).size(px(14.)).text_color(rgb(0x8b8b98)))
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.notices_open = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(list)
+    }
+    fn notification_card(&self, notice: &Notice, cx: &Context<Self>) -> Div {
+        let pending_row = &notice.row;
+        let busy = self.notice_busy.contains(&notice.key);
+        let error = self.notice_errors.get(&notice.key);
+        let (accent, badge_bg, badge_border, card_border, badge_icon) = match notice.kind {
+            NoticeKind::Deploy => (0xfbbf24, 0x2b2111, 0x5b451b, 0x3a2f1c, I::Bell),
+            NoticeKind::Check => (0x34d399, 0x0f2b23, 0x1f5948, 0x1e3a31, I::CircleCheck),
+        };
+        let (pill, title, action_label) = match notice.kind {
+            NoticeKind::Deploy => ("Deployer", "New deployment request", "Mark as deployed"),
+            NoticeKind::Check => (
+                "Check status",
+                "Deployment deployed · check status",
+                "Mark check as done",
+            ),
+        };
+        let (action_bg, action_hover, action_text) = match notice.kind {
+            NoticeKind::Deploy => (0xfbbf24, 0xfcd34d, 0x241a04),
+            NoticeKind::Check => (0x34d399, 0x6ee7b7, 0x04261c),
+        };
+        let meta = match notice.kind {
+            NoticeKind::Deploy => {
+                let requested = if pending_row.deployer_name.is_empty() {
+                    "Unknown requester".into()
+                } else {
+                    format!("Requested by {}", pending_row.deployer_name)
+                };
+                let dates = match (
+                    pending_row.to_be_deployed_on.is_empty(),
+                    pending_row.request_date.is_empty(),
+                ) {
+                    (false, _) => format!("Deploy on {}", pending_row.to_be_deployed_on),
+                    (true, false) => format!("Requested {}", pending_row.request_date),
+                    (true, true) => String::new(),
+                };
+                if dates.is_empty() {
+                    requested
+                } else {
+                    format!("{requested} · {dates}")
+                }
+            }
+            NoticeKind::Check => "Verify, then mark Check Status Done".to_string(),
+        };
+        row()
+            .items_start()
+            .gap_3()
+            .p_3()
+            .rounded_xl()
+            .border_1()
+            .border_color(rgb(card_border))
+            .bg(rgb(0x17171c))
+            .child(
+                row()
+                    .flex_none()
+                    .justify_center()
+                    .size(px(34.))
+                    .rounded_lg()
+                    .bg(rgb(badge_bg))
+                    .border_1()
+                    .border_color(rgb(badge_border))
+                    .child(Icon::new(badge_icon).size(px(17.)).text_color(rgb(accent))),
+            )
+            .child(
+                col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1p5()
+                    .child(
+                        row()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xfafafa))
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .rounded_full()
+                                    .px_2()
+                                    .py_0p5()
+                                    .bg(rgb(badge_bg))
+                                    .text_color(rgb(accent))
+                                    .child(pill),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .max_w(px(360.))
+                                    .truncate()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(0xe4e4e7))
+                                    .child(pending_row.project.clone()),
+                            )
+                            .when(!pending_row.environment.is_empty(), |b| {
+                                b.child(detail_chip(
+                                    &pending_row.environment,
+                                    0xd4d4d8,
+                                    0x24242b,
+                                    0x34343d,
+                                ))
+                            })
+                            .when(!pending_row.branch.is_empty(), |b| {
+                                b.child(
+                                    row()
+                                        .gap_1()
+                                        .rounded_md()
+                                        .bg(rgb(0x1a1a20))
+                                        .border_1()
+                                        .border_color(rgb(0x2e2e37))
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .child(
+                                            Icon::new(I::SquareTerminal)
+                                                .size(px(11.))
+                                                .text_color(rgb(0x8b8b98)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(0xc4c4cc))
+                                                .child(pending_row.branch.clone()),
+                                        ),
+                                )
+                            })
+                            .when(!pending_row.commit_id.is_empty(), |b| {
+                                b.child(
+                                    div()
+                                        .rounded_md()
+                                        .bg(rgb(0x201b31))
+                                        .border_1()
+                                        .border_color(rgb(0x342c53))
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .child(hash(&pending_row.commit_id)),
+                                )
+                            }),
+                    )
+                    .child(div().text_xs().text_color(rgb(0x8b8b98)).child(format!(
+                        "{meta} · {} · Row {}",
+                        pending_row.sheet, pending_row.row
+                    )))
+                    .when(
+                        notice.kind == NoticeKind::Check
+                            && !pending_row.deployer_comments.is_empty(),
+                        |b| {
+                            b.child(
+                                div().text_xs().text_color(rgb(0xa1a1aa)).child(format!(
+                                    "Deployer note: {}",
+                                    pending_row.deployer_comments
+                                )),
+                            )
+                        },
+                    )
+                    .when_some(error, |b, error| b.child(warn(error).text_xs()))
+                    .child(
+                        row()
+                            .w_full()
+                            .justify_end()
+                            .gap_1p5()
+                            .pt_1()
+                            .child(self.notice_button(
+                                format!("notice-dismiss-{}", notice.key),
+                                "Dismiss",
+                                I::Close,
+                                Action::DismissNotice(notice.key.clone()),
+                                0x1c1c22,
+                                0x282830,
+                                0x30303a,
+                                0xb4b4c0,
+                                true,
+                                cx,
+                            ))
+                            .child(self.notice_button(
+                                format!("notice-do-{}", notice.key),
+                                if busy { "Working…" } else { action_label },
+                                if busy { I::LoaderCircle } else { I::Check },
+                                Action::MarkNotice(notice.key.clone()),
+                                action_bg,
+                                action_hover,
+                                action_bg,
+                                action_text,
+                                !busy,
+                                cx,
+                            )),
+                    ),
+            )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn notice_button(
+        &self,
+        id: impl Into<SharedString>,
+        label: impl Into<SharedString>,
+        icon: I,
+        a: Action,
+        bg: u32,
+        bg_hover: u32,
+        border: u32,
+        text: u32,
+        enabled: bool,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        row()
+            .id(id.into())
+            .flex_none()
+            .justify_center()
+            .gap_1p5()
+            .h(px(32.))
+            .px_3()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(border))
+            .bg(rgb(bg))
+            .text_sm()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(text))
+            .when(enabled, |b| {
+                b.cursor_pointer().hover(move |x| x.bg(rgb(bg_hover)))
+            })
+            .when(!enabled, |b| b.opacity(0.55))
+            .child(Icon::new(icon).size(px(15.)))
+            .child(label.into())
+            .on_click(cx.listener(move |s, _, w, cx| {
+                if let Err(e) = s.act(a.clone(), w, cx) {
+                    s.status = e.to_string()
+                }
+                cx.notify()
+            }))
+    }
 }
 const LINE: u32 = 0x29292d;
 fn caption(s: &str) -> Div {
@@ -997,6 +2021,19 @@ fn caption(s: &str) -> Div {
 }
 fn dot(c: u32) -> Div {
     div().flex_none().size(px(7.)).rounded_full().bg(rgb(c))
+}
+fn detail_chip(text: &str, color: u32, bg: u32, border: u32) -> Div {
+    div()
+        .rounded_md()
+        .bg(rgb(bg))
+        .border_1()
+        .border_color(rgb(border))
+        .px_1p5()
+        .py_0p5()
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(color))
+        .child(text.to_owned())
 }
 fn hash(s: &str) -> Div {
     div()
@@ -1100,7 +2137,7 @@ fn skeleton() -> Div {
 }
 impl Render for Desk {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let locked = self.review.is_some() || self.settings || self.success.is_some() || self.busy;
+        let locked = self.review.is_some() || self.settings || self.busy;
         let compact = w.viewport_size().width < px(1100.);
         let query = self.val(11, cx).to_lowercase();
         let mut projects = self.projects.clone();
@@ -1354,6 +2391,7 @@ impl Render for Desk {
             );
         }
         col()
+            .relative()
             .size_full()
             .bg(rgb(0x09090b))
             .text_color(rgb(0xfafafa))
@@ -1414,14 +2452,98 @@ impl Render for Desk {
                                 .text_xs(),
                             ),
                     )
+                    .when_some(self.update_chip(cx), |b, chip| b.child(chip))
+                    .child(self.btn(
+                        "deployer-mode",
+                        if self.cfg.deployer_mode {
+                            "Deployer mode · On"
+                        } else {
+                            "Deployer mode · Off"
+                        },
+                        Action::ToggleDeployerMode,
+                        self.cfg.deployer_mode,
+                        cx,
+                    ))
+                    .child(self.notification_bell(cx))
                     .when(!locked, |b| {
                         b.child(self.btn("config", "Connection", Action::Settings, false, cx))
                     }),
             )
             .child(body)
+            .when(self.notices_open, |b| {
+                b.child(self.notifications_overlay(cx))
+            })
+    }
+}
+async fn run_update(this: WeakEntity<Desk>, cx: &mut AsyncApp) {
+    let result = cx
+        .background_executor()
+        .spawn(async {
+            let tokens = update::token_candidates();
+            update::check(&tokens)
+        })
+        .await;
+    let (outcome, token) = match result {
+        Ok(checked) => checked,
+        Err(e) => {
+            let error = e.to_string();
+            let _ = this.update(cx, |s, cx| {
+                if matches!(s.update, UpdateState::Checking) {
+                    s.update = UpdateState::Failed {
+                        version: None,
+                        page_url: None,
+                        error,
+                    };
+                    cx.notify();
+                }
+            });
+            return;
+        }
+    };
+    match outcome {
+        update::CheckOutcome::UpToDate { latest } => {
+            let _ = this.update(cx, |s, cx| {
+                if matches!(s.update, UpdateState::Checking) {
+                    s.update = UpdateState::UpToDate { latest };
+                    cx.notify();
+                }
+            });
+        }
+        update::CheckOutcome::Available(ready) => {
+            let version = ready.version.clone();
+            let page_url = ready.page_url.clone();
+            if !update::install_enabled() {
+                let _ = this.update(cx, |s, cx| {
+                    s.update = UpdateState::Available { version, page_url };
+                    cx.notify();
+                });
+                return;
+            }
+            let v = version.clone();
+            let _ = this.update(cx, |s, cx| {
+                s.update = UpdateState::Installing { version: v };
+                cx.notify();
+            });
+            let installed = cx
+                .background_executor()
+                .spawn(async move { update::install(&ready, token.as_deref()) })
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                s.update = match installed {
+                    Ok(()) => UpdateState::Ready { version },
+                    Err(e) => UpdateState::Failed {
+                        version: Some(version),
+                        page_url: Some(page_url),
+                        error: e.to_string(),
+                    },
+                };
+                cx.notify();
+            });
+        }
     }
 }
 fn main() {
+    update::cleanup_previous();
     Application::new()
         .with_assets(gpui_component_assets::Assets)
         .run(|cx| {
