@@ -1163,11 +1163,6 @@ impl Desk {
                     )
                 }
                 self.set(6, String::new(), w, cx);
-                let update_token = self.val(13, cx);
-                if !update_token.is_empty() {
-                    update::save_token(&update_token)?;
-                    self.set(13, String::new(), w, cx);
-                }
                 self.cfg.url = url.clone();
                 self.cfg.environments = env;
                 self.cfg.sides = sides;
@@ -1278,11 +1273,6 @@ impl Desk {
                 self.start_new_record(w, cx)?
             }
             Action::CheckUpdate => {
-                let token = self.val(13, cx);
-                if !token.is_empty() {
-                    update::save_token(&token)?;
-                    self.set(13, String::new(), w, cx);
-                }
                 self.check_for_updates(cx);
             }
             Action::Restart => {
@@ -1567,7 +1557,6 @@ impl Desk {
  .child(div().h(px(1.)).bg(rgb(LINE)))
  .child(caption(&format!("Application updates · version {}", update::VERSION)))
  .child(label(&self.update_summary()))
- .child(self.field(13, "GitHub token · optional"))
  .child(row().child(self.btn("check-updates", check_label, check_action, false, cx)));
         }
         if self.notices_page {

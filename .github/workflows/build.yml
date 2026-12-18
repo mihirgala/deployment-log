@@ -81,7 +81,9 @@ jobs:
           /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" "$app/Contents/Info.plist"
           /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${{ github.run_number }}" "$app/Contents/Info.plist"
           plutil -lint "$app/Contents/Info.plist"
-          codesign --force --sign - "$app"
+          # Stable designated requirement so Keychain access survives updates (an
+          # ad-hoc signature otherwise pins to the per-build cdhash).
+          codesign --force --sign - -r='=designated => identifier "com.mihirgala.deployment-log"' "$app"
           tar -czf artifacts/deployment-log-macos-arm64.tar.gz "$app" README.md
       - uses: actions/upload-artifact@v4
         with:

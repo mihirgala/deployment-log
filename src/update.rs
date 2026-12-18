@@ -19,7 +19,6 @@ pub const VERSION: &str = match option_env!("DEPLOYMENT_LOG_VERSION") {
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
 const REPO: &str = "mihirgala/deployment-log";
-const CREDENTIAL_ACCOUNT: &str = "github-update-token";
 const MAX_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -254,7 +253,7 @@ fn fetch_latest(client: &reqwest::blocking::Client, token: Option<&str>) -> Resu
             bail!("No published release was found. Push a v* tag to publish one.")
         }
         401 | 403 => bail!(
-            "GitHub refused the update request (HTTP {}). Check the GitHub token in Connection and the API rate limit.",
+            "GitHub refused the update request (HTTP {}). Check the API rate limit and try again later.",
             status.as_u16()
         ),
         _ => {}
@@ -663,6 +662,9 @@ fn sign(path: &Path) -> Result<()> {
         .arg("--force")
         .arg("--sign")
         .arg("-")
+        // Keep the Keychain ACL valid across updates: pin to the bundle id, not the per-build cdhash.
+        .arg("-r")
+        .arg("=designated => identifier \"com.mihirgala.deployment-log\"")
         .arg(path)
         .status()
         .context("Cannot start codesign to sign the update.")?;
@@ -763,22 +765,6 @@ pub fn restart() -> Result<()> {
     Ok(())
 }
 
-pub fn save_token(token: &str) -> Result<()> {
-    keyring::Entry::new("DeploymentLog", CREDENTIAL_ACCOUNT)?
-        .set_password(token.trim())
-        .context("Could not store the GitHub token in the system credential manager.")?;
-    Ok(())
-}
-
-fn saved_token() -> Option<String> {
-    keyring::Entry::new("DeploymentLog", CREDENTIAL_ACCOUNT)
-        .ok()?
-        .get_password()
-        .ok()
-        .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty())
-}
-
 fn gh_token() -> Option<String> {
     let mut cmd = Command::new("gh");
     #[cfg(windows)]
@@ -794,8 +780,9 @@ fn gh_token() -> Option<String> {
     (!token.is_empty()).then_some(token)
 }
 
-/// Tokens for the private GitHub repository, in order: the token saved in
-/// Connection, environment variables, then an existing `gh` CLI login.
+/// Optional tokens, in order: environment variables, then an existing `gh`
+/// CLI login. The repository is public, so none are required, and nothing is
+/// read from the system keychain.
 pub fn token_candidates() -> Vec<String> {
     let mut tokens = Vec::new();
     let mut add = |token: String| {
@@ -803,9 +790,6 @@ pub fn token_candidates() -> Vec<String> {
             tokens.push(token);
         }
     };
-    if let Some(token) = saved_token() {
-        add(token);
-    }
     for key in ["DEPLOYMENT_LOG_UPDATE_TOKEN", "GITHUB_TOKEN", "GH_TOKEN"] {
         if let Ok(value) = std::env::var(key) {
             add(value.trim().to_string());
