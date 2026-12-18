@@ -1,4 +1,6 @@
 #![windows_subsystem = "windows"]
+mod autostart;
+mod background;
 mod core;
 mod icons;
 mod notify;
@@ -55,6 +57,7 @@ enum Action {
     CheckUpdate,
     Restart,
     ToggleDeployerMode,
+    ToggleStartAtLogin,
     MarkNotice(String),
     DismissNotice(String),
 }
@@ -273,6 +276,15 @@ impl Desk {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(150))
                     .await;
+                for event in background::drain() {
+                    let _ = cx.update(|cx| match event {
+                        background::TrayEvent::Open => background::show_main_window(cx),
+                        background::TrayEvent::Quit => {
+                            background::begin_quit();
+                            cx.quit();
+                        }
+                    });
+                }
                 let events = notify::drain();
                 if events.is_empty() {
                     continue;
@@ -447,7 +459,8 @@ impl Desk {
                 // or marked done.
             }
             notify::ToastEvent::Opened { .. } => {
-                cx.activate(true);
+                // Un-hides the window when the app is sitting in the tray.
+                background::push(background::TrayEvent::Open);
                 self.notices_open = true;
                 self.refresh_pending(cx);
             }
@@ -468,6 +481,19 @@ impl Desk {
         }
         self.notice_errors.remove(key);
         self.sync_notices(cx);
+        cx.notify();
+    }
+    fn toggle_start_at_login(&mut self, cx: &mut Context<Self>) {
+        self.cfg.start_at_login = !self.cfg.start_at_login;
+        if let Err(error) = self.cfg.save() {
+            self.status = error.to_string();
+        }
+        // Development builds never touch the login items.
+        if !cfg!(debug_assertions)
+            && let Err(error) = autostart::set(self.cfg.start_at_login)
+        {
+            self.status = error.to_string();
+        }
         cx.notify();
     }
     fn toggle_deployer_mode(&mut self, cx: &mut Context<Self>) {
@@ -1192,9 +1218,11 @@ impl Desk {
             }
             Action::Restart => {
                 update::restart()?;
+                background::begin_quit();
                 cx.quit();
             }
             Action::ToggleDeployerMode => self.toggle_deployer_mode(cx),
+            Action::ToggleStartAtLogin => self.toggle_start_at_login(cx),
             Action::MarkNotice(key) => self.mark_notice(&key, None, cx),
             Action::DismissNotice(key) => self.dismiss_notice(&key, cx),
         }
@@ -1218,6 +1246,7 @@ impl Desk {
             Action::Restart => Some(I::ArrowUp),
             Action::CheckUpdate => Some(I::Redo2),
             Action::ToggleDeployerMode => Some(I::Bell),
+            Action::ToggleStartAtLogin => Some(I::Check),
             Action::MarkNotice(_) => Some(I::Check),
             Action::DismissNotice(_) => Some(I::Close),
             Action::Pick(_, _) if on => Some(I::Check),
@@ -1424,9 +1453,14 @@ impl Desk {
  .when_some(self.pending_error.as_ref(), |b, error| b.child(warn(&format!("Notification sync failed: {error}"))))
  .child(row().child(self.btn("test","Save & test",Action::Test,true,cx)).child(self.btn("save","Save",Action::Save,false,cx)).child(self.btn("back","Back",Action::Back,false,cx)))
  .child(div().h(px(1.)).bg(rgb(LINE)))
+ .child(caption("Background"))
+ .child(label("Closing the window keeps Deployment Log running in the system tray (menu bar on macOS) so deployer notifications keep arriving. Choose Quit from the tray menu to exit. On Linux the tray needs a desktop that shows tray icons."))
+ .child(row().child(self.btn("start-at-login", if self.cfg.start_at_login { "Start at login · On" } else { "Start at login · Off" }, Action::ToggleStartAtLogin, self.cfg.start_at_login, cx)))
+ .child(label("Applied by installed release builds."))
+ .child(div().h(px(1.)).bg(rgb(LINE)))
  .child(caption(&format!("Application updates · version {}", update::VERSION)))
  .child(label(&self.update_summary()))
- .child(self.field(13, "GitHub token · optional, for private release checks"))
+ .child(self.field(13, "GitHub token · optional"))
  .child(row().child(self.btn("check-updates", check_label, check_action, false, cx)));
         }
         if let Some(v) = &self.success {
@@ -2551,40 +2585,63 @@ async fn run_update(this: WeakEntity<Desk>, cx: &mut AsyncApp) {
         }
     }
 }
+/// The workspace argument, ignoring the launcher flags.
+fn launch_target() -> Option<std::ffi::OsString> {
+    std::env::args_os()
+        .skip(1)
+        .find(|a| !matches!(a.to_string_lossy().as_ref(), "--hidden" | "--restarted"))
+}
+fn has_flag(flag: &str) -> bool {
+    std::env::args_os().any(|a| a.to_string_lossy() == flag)
+}
 fn main() {
+    // One instance only: a second launch asks the running one to show itself.
+    if !background::acquire_instance(has_flag("--restarted")) {
+        return;
+    }
     update::cleanup_previous();
-    Application::new()
-        .with_assets(gpui_component_assets::Assets)
-        .run(|cx| {
-            gpui_component::init(cx);
-            Theme::change(ThemeMode::Dark, None, cx);
-            let colors = &mut Theme::global_mut(cx).colors;
-            colors.background = rgb(0x0c0c0e).into();
-            colors.input = rgb(0x38383e).into();
-            colors.border = rgb(0x2b2b30).into();
-            colors.ring = rgb(0x73737d).into();
-            colors.primary = rgb(0xf4f4f5).into();
-            cx.on_window_closed(|cx| {
-                if cx.windows().is_empty() {
-                    cx.quit()
-                }
-            })
-            .detach();
-            let cfg = match Settings::load() {
-                Ok(v) => v,
-                Err(e) => {
-                    rfd::MessageDialog::new()
-                        .set_title("Cannot load Deployment Log settings")
-                        .set_description(e.to_string())
-                        .show();
-                    cx.quit();
-                    return;
-                }
-            };
-            let bounds = Bounds::centered(None, size(px(1230.), px(800.)), cx);
-            cx.open_window(
+    let start_hidden = has_flag("--hidden");
+    let app = Application::new().with_assets(gpui_component_assets::Assets);
+    // Dock / app-icon click while running in the menu bar.
+    app.on_reopen(|cx| background::show_main_window(cx));
+    app.run(move |cx| {
+        gpui_component::init(cx);
+        Theme::change(ThemeMode::Dark, None, cx);
+        let colors = &mut Theme::global_mut(cx).colors;
+        colors.background = rgb(0x0c0c0e).into();
+        colors.input = rgb(0x38383e).into();
+        colors.border = rgb(0x2b2b30).into();
+        colors.ring = rgb(0x73737d).into();
+        colors.primary = rgb(0xf4f4f5).into();
+        cx.on_window_closed(|cx| {
+            if cx.windows().is_empty() {
+                cx.quit()
+            }
+        })
+        .detach();
+        let cfg = match Settings::load() {
+            Ok(v) => v,
+            Err(e) => {
+                rfd::MessageDialog::new()
+                    .set_title("Cannot load Deployment Log settings")
+                    .set_description(e.to_string())
+                    .show();
+                cx.quit();
+                return;
+            }
+        };
+        // Installed builds keep the login item pointing at the running exe.
+        if !cfg!(debug_assertions) {
+            let _ = autostart::set(cfg.start_at_login);
+        }
+        let tray = background::start_tray();
+        let hidden = start_hidden && tray;
+        let bounds = Bounds::centered(None, size(px(1230.), px(800.)), cx);
+        let window = cx
+            .open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    show: !(hidden && cfg!(windows)),
                     window_min_size: Some(size(px(920.), px(540.))),
                     titlebar: Some(TitlebarOptions {
                         title: Some(
@@ -2601,9 +2658,19 @@ fn main() {
                     ..Default::default()
                 },
                 |w, cx| {
+                    // Closing hides the window while the tray icon exists; only
+                    // Quit from the tray menu (or an update restart) really exits.
+                    w.on_window_should_close(cx, |w, cx| {
+                        if background::quitting() || !background::tray_active() {
+                            true
+                        } else {
+                            background::hide_window(w, cx);
+                            false
+                        }
+                    });
                     let view = cx.new(|cx| Desk::new(cfg, w, cx));
                     view.update(cx, |s, cx| s.load_icons(s.cfg.repos.clone(), cx));
-                    if let Some(p) = std::env::args_os().nth(1).or_else(|| {
+                    if let Some(p) = launch_target().or_else(|| {
                         view.read(cx)
                             .cfg
                             .workspace
@@ -2623,8 +2690,15 @@ fn main() {
                 },
             )
             .unwrap();
+        if hidden {
+            // Started at login: go straight to the tray.
+            if !cfg!(windows) {
+                let _ = window.update(cx, |_, w, cx| background::hide_window(w, cx));
+            }
+        } else {
             cx.activate(true);
-        });
+        }
+    });
 }
 use gpui::prelude::FluentBuilder;
 

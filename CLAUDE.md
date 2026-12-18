@@ -11,6 +11,8 @@ Deployment Log is a standalone Rust + GPUI desktop client for the team's Google 
 - `src/main.rs` — GPUI UI, `Desk` state, `Action` dispatch, auto-update scheduler and UI, `start_new_record`.
 - `src/core.rs` — Git discovery and history, settings, keyring credentials, Apps Script HTTP calls, review/log logic, most tests.
 - `src/notify.rs` — system notifications for deployer mode: Windows reminder toasts, Linux `notify-rust` (resident, with actions), macOS `mac-notification-sys`; the in-app bell is the source of truth and a system dismiss never dismisses the in-app item.
+- `src/background.rs` — single-instance lock, tray icon (`tray-icon` on Windows/macOS, `ksni` StatusNotifierItem on Linux), hide/show of the main window, tray events.
+- `src/autostart.rs` — start at login (Windows Run key, macOS LaunchAgent, Linux XDG autostart), launching with `--hidden`.
 - `src/icons.rs` — local-only icon discovery.
 - `src/update.rs` — self-updater: version parsing, GitHub release lookup, token lookup, SHA-256 verification, per-platform staging and restart.
 - `build.rs` — embeds `DEPLOYMENT_LOG_VERSION` and the Windows icon resource.
@@ -62,6 +64,15 @@ Release builds self-update from GitHub Releases. Extend `src/update.rs` and the 
 - Version is kept in `Cargo.toml`, `Cargo.lock` and `packaging/Info.plist` (currently all `0.3.1`). For the next version bump those files together; refresh `Cargo.lock` with a non-`--locked` cargo command once, then return to `--locked`. CI overrides the macOS bundle version from the tag (or Cargo.toml for non-tag builds) and embeds the tag version in tag builds.
 - Publish with `git tag v0.3.2 && git push origin v0.3.2`. Tags must start with `v` and parse as a version. The `release` job waits for all three builds, downloads artifacts, renames the Windows exe to `deployment-log-windows-x64.exe`, generates `SHA256SUMS.txt`, and creates or updates (uploads with `--clobber`) the GitHub Release. Hyphenated tags are marked prerelease.
 - Builds before 0.2.0 have no updater, so one manual install of a 0.3.0+ build is required before auto-updates work; later releases install automatically. A live check before any release is published correctly reports "No published release was found…".
+
+## Background / tray
+
+- `main()` calls `background::acquire_instance` first. A second launch writes `show.request` in the data dir and exits; the running instance polls it in `start_toast_events` (`background::drain`) and shows its window. Debug builds use separate lock/request files (`instance-dev.lock`, `show-dev.request`). After an update the restarted copy is launched with `--restarted` and waits up to 20 s for the lock; `update::restart` strips `--hidden`/`--restarted`/`--browse` and adds `--restarted`.
+- `background::start_tray()` runs inside `Application::run`. While `background::tray_active()` is true, `on_window_should_close` hides the window (`hide_window`: `ShowWindow(SW_HIDE)` on Windows, `cx.hide()` on macOS, minimize on Linux) and returns false. Tray **Quit** and `Action::Restart` call `background::begin_quit()` then `cx.quit()`. Without a tray the window closes and the app quits (`on_window_closed`).
+- All paths that un-hide go through `background::show_main_window` (tray Open / click, second launch, toast `Opened`, macOS `on_reopen`). Push a `TrayEvent::Open` instead of calling window code from inside an entity update.
+- The workspace launch argument is `launch_target()`, which ignores `--hidden` and `--restarted`. Never read `args_os().nth(1)` directly.
+- `Settings.start_at_login` (default true, Connection toggle). Release builds call `autostart::set` on every launch; debug builds never touch login items.
+- Windows has no `show: false` problem: a `--hidden` launch opens the window with `show: false`; macOS/Linux open then hide.
 
 ## Post-deployment navigation (click-lock fix)
 

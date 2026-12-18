@@ -744,11 +744,15 @@ pub fn cleanup_previous() {}
 pub fn restart() -> Result<()> {
     let exe = running_exe()?;
     let mut cmd = Command::new(&exe);
-    cmd.args(
-        std::env::args_os()
-            .skip(1)
-            .filter(|a| a.to_string_lossy() != "--browse"),
-    );
+    // The restarted copy must show its window and may start while this one is
+    // still exiting, so it waits for the single-instance lock.
+    cmd.args(std::env::args_os().skip(1).filter(|a| {
+        !matches!(
+            a.to_string_lossy().as_ref(),
+            "--browse" | "--hidden" | "--restarted"
+        )
+    }));
+    cmd.arg("--restarted");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

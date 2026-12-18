@@ -18,6 +18,14 @@ Run deployment-log.exe on Windows x64 with Git on PATH and the Visual C++ x64 ru
 
 Turn on **Deployer mode** in the header to be notified of new deployment requests. Each request raises a persistent system notification with a **Deployed** button, and the request also appears under the bell icon in the app. On Windows these are reminder toasts, on Linux freedesktop notifications (resident, no timeout, with action buttons) and on macOS user notifications (set the app's notification style to Alerts in System Settings to see the buttons; macOS toasts cannot be withdrawn programmatically). Dismissing the system notification only hides that toast; the bell keeps the item until you dismiss it in the app or mark it done. When a request is marked deployed, the person who logged it is notified and can mark it **Checked** from the bell.
 
+## Running in the background
+
+Closing the window does not quit Deployment Log: it keeps running in the system tray (menu bar on macOS) so deployer notifications keep arriving. Click the tray icon, or choose **Open Deployment Log**, to bring the window back; **Quit Deployment Log** in the tray menu is the only way to exit. Launching the app again while it is running just shows the existing window.
+
+Installed (release) builds start at login straight into the tray (`--hidden`). Turn this off under Connection → Start at login. It uses the per-user Run key on Windows, a LaunchAgent on macOS and an XDG autostart entry on Linux. Development builds never register themselves.
+
+On Linux the tray is a StatusNotifierItem, so it needs a desktop that shows tray icons (KDE, or GNOME with the AppIndicator extension). Linux cannot hide a window through GPUI, so closing minimizes it instead. If no tray is available, closing the window quits as before. A staged update is applied the next time the app starts, so use Quit from the tray (or the Restart button) to pick it up.
+
 ## Local storage and development
 
 The team key is stored per deployment ID using Windows Credential Manager, macOS Keychain or Linux Secret Service. The web app URL, recent paths, options and per-repository defaults are saved under %LOCALAPPDATA%\DeploymentLog\settings.json. Reviewing remembers the project, deployer and application side. The app does not read VS Code credentials.

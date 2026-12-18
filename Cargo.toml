@@ -17,9 +17,13 @@ rfd = "0.15"
 dirs = "6"
 reqwest = {version="0.12",features=["blocking","json"]}
 sha2 = "0.10"
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+tray-icon = "0.28"
+png = "0.18"
+
 [target.'cfg(windows)'.dependencies]
 keyring = {version="3",features=["windows-native"]}
-windows = {version="0.62",features=["Data_Xml_Dom","Foundation","UI_Notifications","Win32_System_Com"]}
+windows = {version="0.62",features=["Data_Xml_Dom","Foundation","UI_Notifications","Win32_System_Com","Win32_Foundation","Win32_UI_WindowsAndMessaging"]}
 windows-registry = "0.6"
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui = {version='0.2.2',features=['runtime_shaders']}
@@ -28,6 +32,8 @@ mac-notification-sys = "0.6"
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = {version="3",features=["sync-secret-service","crypto-rust"]}
 notify-rust = {version="4",default-features=false,features=["z"]}
+ksni = {version="0.3",default-features=false,features=["blocking","async-io"]}
+png = "0.18"
 
 [profile.dev]
 debug = 0

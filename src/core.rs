@@ -24,6 +24,7 @@ pub struct Settings {
     pub deployer_mode: bool,
     pub notify_name: String,
     pub dismissed: std::collections::BTreeSet<String>,
+    pub start_at_login: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -38,6 +39,7 @@ impl Default for Settings {
             deployer_mode: false,
             notify_name: String::new(),
             dismissed: Default::default(),
+            start_at_login: true,
         }
     }
 }
@@ -826,6 +828,7 @@ mod tests {
         assert!(!old.deployer_mode);
         assert!(old.notify_name.is_empty());
         assert!(old.dismissed.is_empty());
+        assert!(old.start_at_login);
         let saved = json!({
             "deployer_mode": true,
             "notify_name": "Mihir Gala",
