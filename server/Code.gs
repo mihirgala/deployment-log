@@ -216,6 +216,7 @@ function pending_(ss) {
       var deployed = statusValue_(r[c.deployedStatus - 1]);
       var check = statusValue_(r[c.checkStatus - 1]);
       if (isDone_(deployed) && isDone_(check)) continue;
+      if (!field_(r, c.project)) continue; // blank template rows are not requests
       var rowNumber = layout.headerRow + 1 + j;
       out.push({
         sheet: sheets[i].getName(),
@@ -261,8 +262,8 @@ function updateStatus_(ss, body, target) {
   if (!sheet) return { ok: false, error: 'Tab "' + body.sheet + '" was not found.' };
   var layout = readLayout_(sheet);
   var c = layout.cols;
-  if (!c.project || !c.commitId || !c.deployedStatus || !c.checkStatus) {
-    return { ok: false, error: 'Tab "' + sheet.getName() + '" needs Project, Commit ID, Deployed Status and Check Status columns.' };
+  if (!c.project || !c.deployedStatus || !c.checkStatus) {
+    return { ok: false, error: 'Tab "' + sheet.getName() + '" needs Project, Deployed Status and Check Status columns.' };
   }
   var last = lastRecordRow_(sheet, layout);
   if (rowNumber <= layout.headerRow || rowNumber > last) {
@@ -270,7 +271,7 @@ function updateStatus_(ss, body, target) {
   }
   var row = sheet.getRange(rowNumber, 1, 1, layout.lastCol).getValues()[0];
   if (!body.project || !same_(row[c.project - 1], body.project) ||
-      !commitMatches_(row[c.commitId - 1], body.commitId)) {
+      (c.commitId && !commitMatches_(row[c.commitId - 1], body.commitId))) {
     return { ok: false, error: 'Row ' + rowNumber + ' changed since it was loaded. Pending rows were refreshed.' };
   }
 
