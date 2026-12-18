@@ -144,6 +144,8 @@ pub fn hide_window(window: &mut Window, cx: &mut App) {
     #[cfg(target_os = "macos")]
     {
         let _ = &window;
+        // Menu-bar only: drop the Dock icon, then hide the app.
+        set_dock_icon(false);
         cx.hide();
     }
     #[cfg(not(any(windows, target_os = "macos")))]
@@ -154,7 +156,23 @@ pub fn hide_window(window: &mut Window, cx: &mut App) {
     }
 }
 
+/// macOS: show or remove the Dock icon (regular vs. accessory activation).
+#[cfg(target_os = "macos")]
+fn set_dock_icon(visible: bool) {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+    if let Some(mtm) = MainThreadMarker::new() {
+        NSApplication::sharedApplication(mtm).setActivationPolicy(if visible {
+            NSApplicationActivationPolicy::Regular
+        } else {
+            NSApplicationActivationPolicy::Accessory
+        });
+    }
+}
+
 pub fn show_window(window: &mut Window, cx: &mut App) {
+    #[cfg(target_os = "macos")]
+    set_dock_icon(true);
     #[cfg(windows)]
     win::show(window, true);
     window.activate_window();

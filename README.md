@@ -22,7 +22,7 @@ The bell popup has a **View all** button that opens the **Pending work** page wi
 
 ## Running in the background
 
-Closing the window does not quit Deployment Log: it keeps running in the system tray (menu bar on macOS) so deployer notifications keep arriving. Click the tray icon, or choose **Open Deployment Log**, to bring the window back; **Quit Deployment Log** in the tray menu is the only way to exit. Launching the app again while it is running just shows the existing window.
+Closing the window does not quit Deployment Log: it keeps running in the system tray (menu bar on macOS) so deployer notifications keep arriving. Click the tray icon, or choose **Open Deployment Log**, to bring the window back; **Quit Deployment Log** in the tray menu is the only way to exit. Launching the app again while it is running just shows the existing window. On macOS the Dock icon disappears while the window is closed (menu-bar only) and returns when you reopen it.
 
 Installed (release) builds start at login straight into the tray (`--hidden`). Turn this off under Connection → Start at login. It uses the per-user Run key on Windows, a LaunchAgent on macOS and an XDG autostart entry on Linux. Development builds never register themselves.
 
