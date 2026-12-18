@@ -504,7 +504,8 @@ function parseDate_(s) {
 
 /** Short and full hashes match each other (a prefix of at least 7 characters). */
 function commitMatches_(a, b) {
-  a = String(a).toLowerCase(); b = String(b).toLowerCase();
+  a = String(a).trim().toLowerCase(); b = String(b).trim().toLowerCase();
+  if (!a && !b) return true; // rows logged without a commit id
   var n = Math.min(a.length, b.length);
   return n >= 7 && a.slice(0, n) === b.slice(0, n);
 }

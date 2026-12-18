@@ -1034,6 +1034,14 @@ impl Desk {
                 }
                 self.set(13, String::new(), w, cx);
                 self.set(14, self.cfg.notify_name.clone(), w, cx);
+                // set_value leaves single-line cursors at the end, which scrolls
+                // long values out of view. Park every cursor at the start; the
+                // last one (Web app URL) keeps focus.
+                for i in [14, 13, 9, 8, 7, 6, 5] {
+                    self.fields[i].update(cx, |f, cx| {
+                        f.set_cursor_position(gpui_component::input::Position::new(0, 0), w, cx)
+                    });
+                }
             }
             Action::Back => {
                 self.settings = false;
@@ -1586,6 +1594,7 @@ impl Desk {
             .id("notification-bell")
             .flex_none()
             .relative()
+            .items_center()
             .justify_center()
             .size(px(34.))
             .rounded_md()
@@ -1606,8 +1615,8 @@ impl Desk {
                 b.child(
                     div()
                         .absolute()
-                        .top(px(-5.))
-                        .right(px(-5.))
+                        .top(px(-7.))
+                        .right(px(-7.))
                         .min_w(px(17.))
                         .h(px(17.))
                         .px_1()
