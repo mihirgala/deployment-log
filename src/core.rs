@@ -181,14 +181,19 @@ pub struct StatusUpdate {
 pub fn pending_payload() -> Value {
     json!({"action":"pending"})
 }
-pub fn mark_deployed_payload(row: &PendingRow) -> Value {
-    json!({
+pub fn mark_deployed_payload(row: &PendingRow, comment: &str) -> Value {
+    let mut value = json!({
         "action": "markDeployed",
         "sheet": row.sheet,
         "row": row.row,
         "project": row.project,
         "commitId": row.commit_id
-    })
+    });
+    let comment = comment.trim();
+    if !comment.is_empty() {
+        value["comment"] = json!(comment);
+    }
+    value
 }
 pub fn mark_checked_payload(row: &PendingRow) -> Value {
     json!({
@@ -215,8 +220,8 @@ pub fn pending(url: &str) -> Result<Vec<PendingRow>> {
         serde_json::from_value(rows).context("Unexpected pending deployment response.")?;
     Ok(rows)
 }
-pub fn mark_deployed(url: &str, row: &PendingRow) -> Result<StatusUpdate> {
-    let value = call(url, mark_deployed_payload(row))?;
+pub fn mark_deployed(url: &str, row: &PendingRow, comment: &str) -> Result<StatusUpdate> {
+    let value = call(url, mark_deployed_payload(row, comment))?;
     Ok(status_from(&value))
 }
 pub fn mark_checked(url: &str, row: &PendingRow) -> Result<StatusUpdate> {
@@ -793,7 +798,7 @@ mod tests {
         assert_eq!(row.deployed_status, "Done");
         assert_eq!(row.check_status, "ToDo");
         assert_eq!(
-            mark_deployed_payload(&row),
+            mark_deployed_payload(&row, "  "),
             json!({
                 "action": "markDeployed",
                 "sheet": "Dec'26",
@@ -801,6 +806,10 @@ mod tests {
                 "project": "Web",
                 "commitId": "abc1234"
             })
+        );
+        assert_eq!(
+            mark_deployed_payload(&row, " Rolled out ")["comment"],
+            "Rolled out"
         );
         assert_eq!(mark_checked_payload(&row)["action"], "markChecked");
         assert_eq!(

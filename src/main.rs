@@ -60,6 +60,10 @@ enum Action {
     ToggleStartAtLogin,
     MarkNotice(String),
     DismissNotice(String),
+    OpenNotices,
+    NoticeTab(NoticeKind),
+    MarkSelected,
+    RefreshNotices,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,6 +159,9 @@ struct Desk {
     pending_error: Option<String>,
     notices: Vec<Notice>,
     notices_open: bool,
+    notices_page: bool,
+    notice_tab: NoticeKind,
+    notice_selected: std::collections::BTreeSet<String>,
     shown_toasts: std::collections::BTreeSet<String>,
     notice_busy: std::collections::BTreeSet<String>,
     notice_errors: std::collections::BTreeMap<String, String>,
@@ -180,6 +187,7 @@ impl Desk {
             "Find branch…",
             "Leave blank to keep saved GitHub token",
             "Your name · check-status notifications",
+            "Optional deployer comment, added to the sheet",
         ]
         .into_iter()
         .enumerate()
@@ -238,6 +246,9 @@ impl Desk {
             pending_error: None,
             notices: Vec::new(),
             notices_open: false,
+            notices_page: false,
+            notice_tab: NoticeKind::Deploy,
+            notice_selected: Default::default(),
             shown_toasts: Default::default(),
             notice_busy: Default::default(),
             notice_errors: Default::default(),
@@ -506,33 +517,56 @@ impl Desk {
         cx.notify();
     }
     fn mark_notice(&mut self, key: &str, kind_hint: Option<NoticeKind>, cx: &mut Context<Self>) {
-        if self.notice_busy.contains(key) || self.cfg.url.is_empty() {
-            return;
-        }
         let Some(notice) = self.notices.iter().find(|notice| notice.key == key) else {
             return;
         };
         if kind_hint.is_some_and(|kind| kind != notice.kind) {
             return;
         }
-        let kind = notice.kind;
-        let row = notice.row.clone();
+        let item = (notice.key.clone(), notice.kind, notice.row.clone());
+        self.mark_rows(vec![item], String::new(), cx);
+    }
+    /// Mark several rows one after another in a single background task. The
+    /// comment is only sent with Deployed Status updates.
+    fn mark_rows(
+        &mut self,
+        items: Vec<(String, NoticeKind, PendingRow)>,
+        comment: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.cfg.url.is_empty() {
+            return;
+        }
+        let items: Vec<_> = items
+            .into_iter()
+            .filter(|(key, _, _)| !self.notice_busy.contains(key))
+            .collect();
+        if items.is_empty() {
+            return;
+        }
+        for (key, _, _) in &items {
+            self.notice_busy.insert(key.clone());
+            self.notice_errors.remove(key);
+        }
         let url = self.cfg.url.clone();
-        let key = key.to_string();
-        self.notice_busy.insert(key.clone());
-        self.notice_errors.remove(&key);
-        let task_key = key.clone();
         let task = cx.background_executor().spawn(async move {
-            let result = match kind {
-                NoticeKind::Deploy => mark_deployed(&url, &row),
-                NoticeKind::Check => mark_checked(&url, &row),
-            };
-            (task_key, kind, result)
+            items
+                .into_iter()
+                .map(|(key, kind, row)| {
+                    let result = match kind {
+                        NoticeKind::Deploy => mark_deployed(&url, &row, &comment),
+                        NoticeKind::Check => mark_checked(&url, &row),
+                    };
+                    (key, kind, row, result)
+                })
+                .collect::<Vec<_>>()
         });
         cx.spawn(async move |this, cx| {
-            let (key, kind, result) = task.await;
+            let results = task.await;
             let _ = this.update(cx, |s, cx| {
-                s.finish_notice_action(&key, kind, result, cx);
+                for (key, kind, row, result) in results {
+                    s.finish_notice_action(&key, kind, &row, result, cx);
+                }
                 cx.notify();
             });
         })
@@ -543,22 +577,21 @@ impl Desk {
         &mut self,
         key: &str,
         kind: NoticeKind,
+        row: &PendingRow,
         result: Result<StatusUpdate>,
         cx: &mut Context<Self>,
     ) {
         self.notice_busy.remove(key);
         match result {
             Ok(update) => {
-                if let Some(notice) = self.notices.iter().find(|notice| notice.key == key) {
-                    let (sheet, row) = (notice.row.sheet.clone(), notice.row.row);
-                    for pending in &mut self.pending {
-                        if pending.sheet == sheet && pending.row == row {
-                            pending.deployed_status = update.deployed_status.clone();
-                            pending.check_status = update.check_status.clone();
-                        }
+                for pending in &mut self.pending {
+                    if pending.sheet == row.sheet && pending.row == row.row {
+                        pending.deployed_status = update.deployed_status.clone();
+                        pending.check_status = update.check_status.clone();
                     }
                 }
                 self.notice_errors.remove(key);
+                self.notice_selected.remove(key);
                 if self.shown_toasts.remove(key) {
                     notify::remove(key);
                 }
@@ -572,11 +605,29 @@ impl Desk {
             Err(error) => {
                 self.notice_errors
                     .insert(key.to_string(), format!("{error}"));
-                // Refresh in case the row changed; keep the OS toast key marked
-                // as shown so a server outage does not re-toast every 10s.
                 self.refresh_pending(cx);
             }
         }
+    }
+    /// Rows for the Pending work page, independent of popup dismissals.
+    fn page_rows(&self, kind: NoticeKind, cx: &App) -> Vec<(String, PendingRow)> {
+        let identity = normalized_name(&self.notification_identity(cx));
+        self.pending
+            .iter()
+            .filter(|row| {
+                let deployed = status_done(&row.deployed_status);
+                match kind {
+                    NoticeKind::Deploy => self.cfg.deployer_mode && !deployed,
+                    NoticeKind::Check => {
+                        deployed
+                            && !status_done(&row.check_status)
+                            && !identity.is_empty()
+                            && normalized_name(&row.deployer_name) == identity
+                    }
+                }
+            })
+            .map(|row| (notice_key(kind, row), row.clone()))
+            .collect()
     }
     /// Clear submission-specific fields so the next deployment starts fresh.
     fn start_new_record(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
@@ -908,6 +959,7 @@ impl Desk {
                     self.check_build(cx);
                 }
                 self.settings = false;
+                self.notices_page = false;
                 self.review = None;
                 self.success = None;
                 self.cfg.save()?;
@@ -933,6 +985,17 @@ impl Desk {
         Ok(())
     }
     fn act(&mut self, a: Action, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
+        if matches!(
+            a,
+            Action::Browse
+                | Action::OpenPath
+                | Action::Load(_)
+                | Action::Branch(_, _)
+                | Action::Choose(_)
+                | Action::Review
+        ) {
+            self.notices_page = false;
+        }
         if self.busy
             || (self.loading.is_some() && !matches!(a, Action::Load(_) | Action::Restart))
             || (matches!(a, Action::Browse | Action::OpenPath)
@@ -1070,6 +1133,9 @@ impl Desk {
                 }
             }
             Action::Back => {
+                if !self.settings {
+                    self.notices_page = false;
+                }
                 self.settings = false;
                 self.review = None;
                 self.set(6, String::new(), w, cx)
@@ -1207,7 +1273,10 @@ impl Desk {
                 );
                 cx.open_url(url)
             }
-            Action::New => self.start_new_record(w, cx)?,
+            Action::New => {
+                self.notices_page = false;
+                self.start_new_record(w, cx)?
+            }
             Action::CheckUpdate => {
                 let token = self.val(13, cx);
                 if !token.is_empty() {
@@ -1225,6 +1294,35 @@ impl Desk {
             Action::ToggleStartAtLogin => self.toggle_start_at_login(cx),
             Action::MarkNotice(key) => self.mark_notice(&key, None, cx),
             Action::DismissNotice(key) => self.dismiss_notice(&key, cx),
+            Action::OpenNotices => {
+                self.notices_page = true;
+                self.settings = false;
+                self.review = None;
+                self.notices_open = false;
+                self.refresh_pending(cx);
+            }
+            Action::NoticeTab(kind) => self.notice_tab = kind,
+            Action::RefreshNotices => self.refresh_pending(cx),
+            Action::MarkSelected => {
+                let kind = self.notice_tab;
+                let items: Vec<_> = self
+                    .page_rows(kind, cx)
+                    .into_iter()
+                    .filter(|(key, _)| self.notice_selected.contains(key))
+                    .map(|(key, row)| (key, kind, row))
+                    .collect();
+                let comment = if kind == NoticeKind::Deploy {
+                    self.val(15, cx)
+                } else {
+                    String::new()
+                };
+                if !items.is_empty() {
+                    self.mark_rows(items, comment, cx);
+                    if kind == NoticeKind::Deploy {
+                        self.set(15, String::new(), w, cx);
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -1247,7 +1345,9 @@ impl Desk {
             Action::CheckUpdate => Some(I::Redo2),
             Action::ToggleDeployerMode => Some(I::Bell),
             Action::ToggleStartAtLogin => Some(I::Check),
-            Action::MarkNotice(_) => Some(I::Check),
+            Action::MarkNotice(_) | Action::MarkSelected => Some(I::Check),
+            Action::OpenNotices => Some(I::Bell),
+            Action::RefreshNotices => Some(I::Redo2),
             Action::DismissNotice(_) => Some(I::Close),
             Action::Pick(_, _) if on => Some(I::Check),
             _ => None,
@@ -1287,7 +1387,14 @@ impl Desk {
             .when_some(icon, |b, i| b.child(Icon::new(i).size(px(15.))))
             .child(label.into())
             .on_click(cx.listener(move |s, _, w, cx| {
-                if !matches!(&a, Action::MarkNotice(_) | Action::DismissNotice(_)) {
+                if !matches!(
+                    &a,
+                    Action::MarkNotice(_)
+                        | Action::DismissNotice(_)
+                        | Action::NoticeTab(_)
+                        | Action::MarkSelected
+                        | Action::RefreshNotices
+                ) {
                     s.notices_open = false;
                 }
                 if let Err(e) = s.act(a.clone(), w, cx) {
@@ -1463,6 +1570,9 @@ impl Desk {
  .child(self.field(13, "GitHub token · optional"))
  .child(row().child(self.btn("check-updates", check_label, check_action, false, cx)));
         }
+        if self.notices_page {
+            return self.notices_page_view(base, cx);
+        }
         if let Some(v) = &self.success {
             return base
                 .child(title("Deployment logged"))
@@ -1630,7 +1740,10 @@ impl Desk {
             .relative()
             .items_center()
             .justify_center()
-            .size(px(34.))
+            .h(px(34.))
+            .min_w(px(34.))
+            .px_2()
+            .gap_1p5()
             .rounded_md()
             .border_1()
             .border_color(rgb(if open {
@@ -1648,22 +1761,9 @@ impl Desk {
             .when(has_notices, |b| {
                 b.child(
                     div()
-                        .absolute()
-                        .top(px(-7.))
-                        .right(px(-7.))
-                        .min_w(px(17.))
-                        .h(px(17.))
-                        .px_1()
-                        .rounded_full()
-                        .bg(rgb(0xfbbf24))
-                        .border_1()
-                        .border_color(rgb(0x151517))
-                        .text_color(rgb(0x241a04))
                         .text_xs()
                         .font_weight(FontWeight::BOLD)
-                        .flex()
-                        .items_center()
-                        .justify_center()
+                        .text_color(rgb(0xfbbf24))
                         .child(if count > 9 {
                             "9+".to_string()
                         } else {
@@ -1797,6 +1897,13 @@ impl Desk {
                         )
                     })
                     .child(div().flex_1())
+                    .child(self.btn(
+                        "notices-view-all",
+                        "View all",
+                        Action::OpenNotices,
+                        false,
+                        cx,
+                    ))
                     .child(
                         row()
                             .id("notifications-close")
@@ -1814,6 +1921,176 @@ impl Desk {
                     ),
             )
             .child(list)
+    }
+    fn notices_page_view(&self, base: Div, cx: &Context<Self>) -> Div {
+        use gpui_component::checkbox::Checkbox;
+        let kind = self.notice_tab;
+        let rows = self.page_rows(kind, cx);
+        let deploy_count = self.page_rows(NoticeKind::Deploy, cx).len();
+        let check_count = self.page_rows(NoticeKind::Check, cx).len();
+        let selected = rows
+            .iter()
+            .filter(|(key, _)| self.notice_selected.contains(key))
+            .count();
+        let all = !rows.is_empty() && selected == rows.len();
+        let any_busy = rows.iter().any(|(key, _)| self.notice_busy.contains(key));
+        let verb = match kind {
+            NoticeKind::Deploy => "deployed",
+            NoticeKind::Check => "checked",
+        };
+        let tab = |id: &'static str, text: String, k: NoticeKind| {
+            self.btn(id, text, Action::NoticeTab(k), kind == k, cx)
+        };
+        let mut list = col().gap_2();
+        if rows.is_empty() {
+            let hint = match kind {
+                NoticeKind::Deploy if !self.cfg.deployer_mode => {
+                    "Turn on Deployer mode in the sidebar to see deployments waiting for you."
+                }
+                NoticeKind::Deploy => "No deployments are waiting.",
+                NoticeKind::Check => {
+                    "Nothing to confirm. Rows you requested appear here once they are deployed."
+                }
+            };
+            list = list.child(label(hint));
+        }
+        for (key, pending_row) in &rows {
+            let busy = self.notice_busy.contains(key);
+            let checked = self.notice_selected.contains(key);
+            let toggle_key = key.clone();
+            let meta = [
+                pending_row.environment.as_str(),
+                pending_row.branch.as_str(),
+                pending_row.deployer_name.as_str(),
+                pending_row.request_date.as_str(),
+            ]
+            .into_iter()
+            .filter(|x| !x.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ");
+            list = list.child(
+                row()
+                    .items_start()
+                    .gap_3()
+                    .p_3()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(if checked { 0x65656d } else { LINE }))
+                    .bg(rgb(0x151517))
+                    .child(
+                        Checkbox::new(SharedString::from(format!("sel-{key}")))
+                            .checked(checked)
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                if !s.notice_selected.remove(&toggle_key) {
+                                    s.notice_selected.insert(toggle_key.clone());
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xfafafa))
+                                    .child(format!(
+                                        "{} · {}",
+                                        pending_row.project,
+                                        if pending_row.commit_id.is_empty() {
+                                            "no commit".to_string()
+                                        } else {
+                                            pending_row.commit_id.chars().take(7).collect()
+                                        }
+                                    )),
+                            )
+                            .child(div().text_xs().text_color(rgb(0x8b8b98)).child(format!(
+                                "{meta} · {} · Row {}",
+                                pending_row.sheet, pending_row.row
+                            )))
+                            .when(!pending_row.deployer_comments.is_empty(), |b| {
+                                b.child(div().text_xs().text_color(rgb(0xa1a1aa)).child(format!(
+                                    "Deployer note: {}",
+                                    pending_row.deployer_comments
+                                )))
+                            })
+                            .when_some(self.notice_errors.get(key), |b, error| {
+                                b.child(warn(error).text_xs())
+                            }),
+                    )
+                    .child(self.notice_button(
+                        format!("page-do-{key}"),
+                        if busy { "Working…" } else { "Mark" },
+                        if busy { I::LoaderCircle } else { I::Check },
+                        Action::MarkNotice(key.clone()),
+                        0x1c1c22,
+                        0x282830,
+                        0x30303a,
+                        0xf4f4f5,
+                        !busy,
+                        cx,
+                    )),
+            );
+        }
+        base.child(title("Pending work"))
+            .child(label(
+                "Select one or more rows and mark them together. Your current notifications stay in the bell.",
+            ))
+            .child(
+                row()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(tab("tab-deploy", format!("Pending deployments · {deploy_count}"), NoticeKind::Deploy))
+                    .child(tab("tab-check", format!("Pending confirmations · {check_count}"), NoticeKind::Check)),
+            )
+            .child(
+                row()
+                    .gap_3()
+                    .items_center()
+                    .flex_wrap()
+                    .child(
+                        Checkbox::new("select-all")
+                            .label("Select all")
+                            .checked(all)
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                let on = !all;
+                                s.notice_selected.clear();
+                                if on {
+                                    let keys: Vec<String> = s
+                                        .page_rows(s.notice_tab, cx)
+                                        .into_iter()
+                                        .map(|(key, _)| key)
+                                        .collect();
+                                    s.notice_selected.extend(keys);
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(label(&format!("{selected} selected")))
+                    .child(div().flex_1())
+                    .child(self.btn("notices-refresh", "Refresh", Action::RefreshNotices, false, cx))
+                    .child(self.btn("notices-back", "Back", Action::Back, false, cx)),
+            )
+            .when(kind == NoticeKind::Deploy, |b| {
+                b.child(self.field(15, "Deployer comment · optional, added to every selected row"))
+            })
+            .when_some(self.pending_error.as_ref(), |b, error| {
+                b.child(warn(&format!("Notification sync failed: {error}")))
+            })
+            .child(list)
+            .child(row().child(self.btn(
+                "notices-mark",
+                if any_busy {
+                    "Working…".to_string()
+                } else {
+                    format!("Mark {selected} as {verb}")
+                },
+                Action::MarkSelected,
+                selected > 0 && !any_busy,
+                cx,
+            )))
     }
     fn notification_card(&self, notice: &Notice, cx: &Context<Self>) -> Div {
         let pending_row = &notice.row;

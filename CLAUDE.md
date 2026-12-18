@@ -8,6 +8,7 @@ Deployment Log is a standalone Rust + GPUI desktop client for the team's Google 
 
 ## Layout
 
+- Pending work page (`notices_page`, `notices_page_view`, `page_rows`, `mark_rows`): bell popup "View all" opens tabs for pending deployments/confirmations built from `Desk.pending` (not filtered by dismissals), with checkboxes, bulk marking, and an optional deployer comment (`fields[15]`) sent as `comment` in `markDeployed` and written by `server/Code.gs` to Deployer Comments. Redeploy the Apps Script when `Code.gs` changes.
 - `src/main.rs` — GPUI UI, `Desk` state, `Action` dispatch, auto-update scheduler and UI, `start_new_record`.
 - `src/core.rs` — Git discovery and history, settings, keyring credentials, Apps Script HTTP calls, review/log logic, most tests.
 - `src/notify.rs` — system notifications for deployer mode: Windows reminder toasts, Linux `notify-rust` (resident, with actions), macOS `mac-notification-sys`; the in-app bell is the source of truth and a system dismiss never dismisses the in-app item.

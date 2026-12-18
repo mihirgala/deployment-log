@@ -301,6 +301,15 @@ function updateStatus_(ss, body, target) {
   }
   cell.setValue(safeText_(fitted.value));
 
+  var note = String(body.comment || '').trim();
+  if (target === 'deployedStatus' && note && c.deployerComments) {
+    var cc = sheet.getRange(rowNumber, c.deployerComments);
+    if (cc.getFormula() === '') {
+      var oldNote = String(cc.getValue() || '').trim();
+      cc.setValue(safeText_(oldNote ? oldNote + ' | ' + note : note));
+    }
+  }
+
   if (target === 'deployedStatus') deployed = DONE_STATUS;
   else check = DONE_STATUS;
   return {

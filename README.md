@@ -18,6 +18,8 @@ Run deployment-log.exe on Windows x64 with Git on PATH and the Visual C++ x64 ru
 
 Turn on **Deployer mode** in the header to be notified of new deployment requests. Each request raises a persistent system notification with a **Deployed** button, and the request also appears under the bell icon in the app. On Windows these are reminder toasts, on Linux freedesktop notifications (resident, no timeout, with action buttons) and on macOS user notifications (set the app's notification style to Alerts in System Settings to see the buttons; macOS toasts cannot be withdrawn programmatically). Dismissing the system notification only hides that toast; the bell keeps the item until you dismiss it in the app or mark it done. When a request is marked deployed, the person who logged it is notified and can mark it **Checked** from the bell.
 
+The bell popup has a **View all** button that opens the **Pending work** page with two tabs: **Pending deployments** (requests waiting for you as deployer) and **Pending confirmations** (your own requests that are deployed and waiting for your check). Tick one or more rows (or Select all) and mark them together. On the deployments tab you can add an optional deployer comment, which is written to the sheet's Deployer Comments column (appended with ` | ` if a note exists). This needs the updated `server/Code.gs` deployed.
+
 ## Running in the background
 
 Closing the window does not quit Deployment Log: it keeps running in the system tray (menu bar on macOS) so deployer notifications keep arriving. Click the tray icon, or choose **Open Deployment Log**, to bring the window back; **Quit Deployment Log** in the tray menu is the only way to exit. Launching the app again while it is running just shows the existing window.
