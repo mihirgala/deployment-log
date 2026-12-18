@@ -15,6 +15,8 @@ concurrency:
 
 jobs:
   build:
+    # A release commit is built by its v* tag run, so skip the duplicate branch run.
+    if: github.ref_type == 'tag' || !startsWith(github.event.head_commit.message, 'Release ')
     name: ${{ matrix.platform }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
