@@ -658,16 +658,24 @@ fn copy_dir(from: &Path, to: &Path) -> Result<()> {
 
 #[cfg(target_os = "macos")]
 fn sign(path: &Path) -> Result<()> {
+    // Keep the Keychain ACL valid across updates: pin to the bundle id, not the
+    // per-build cdhash. codesign reads the requirement from a file.
+    let req = std::env::temp_dir().join(format!("deployment-log-{}.req", std::process::id()));
+    fs::write(
+        &req,
+        "designated => identifier \"com.mihirgala.deployment-log\"\n",
+    )?;
     let status = Command::new("codesign")
         .arg("--force")
         .arg("--sign")
         .arg("-")
-        // Keep the Keychain ACL valid across updates: pin to the bundle id, not the per-build cdhash.
         .arg("-r")
-        .arg("=designated => identifier \"com.mihirgala.deployment-log\"")
+        .arg(&req)
         .arg(path)
         .status()
-        .context("Cannot start codesign to sign the update.")?;
+        .context("Cannot start codesign to sign the update.");
+    let _ = fs::remove_file(&req);
+    let status = status?;
     ensure!(status.success(), "Could not sign the downloaded app.");
     Ok(())
 }

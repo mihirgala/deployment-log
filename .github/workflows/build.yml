@@ -83,7 +83,9 @@ jobs:
           plutil -lint "$app/Contents/Info.plist"
           # Stable designated requirement so Keychain access survives updates (an
           # ad-hoc signature otherwise pins to the per-build cdhash).
-          codesign --force --sign - -r='=designated => identifier "com.mihirgala.deployment-log"' "$app"
+          echo 'designated => identifier "com.mihirgala.deployment-log"' > "$RUNNER_TEMP/dl.req"
+          codesign --force --sign - -r "$RUNNER_TEMP/dl.req" "$app"
+          codesign -d -r- "$app"
           tar -czf artifacts/deployment-log-macos-arm64.tar.gz "$app" README.md
       - uses: actions/upload-artifact@v4
         with:
