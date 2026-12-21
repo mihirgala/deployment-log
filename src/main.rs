@@ -64,6 +64,7 @@ enum Action {
     NoticeTab(NoticeKind),
     MarkSelected,
     RefreshNotices,
+    Tag(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,49 +166,59 @@ struct Desk {
     shown_toasts: std::collections::BTreeSet<String>,
     notice_busy: std::collections::BTreeSet<String>,
     notice_errors: std::collections::BTreeMap<String, String>,
+    tags: std::collections::BTreeSet<String>,
 }
 fn choices(s: &str) -> impl Iterator<Item = &str> {
     s.split(',').map(str::trim).filter(|x| !x.is_empty())
 }
+const FIELD_HINTS: [&str; 17] = [
+    "Project name",
+    "Branch",
+    "Your name",
+    "YYYY-MM-DD",
+    "Optional notes",
+    "https://script.google.com/macros/s/…/exec",
+    "Leave blank to keep saved key",
+    "Stage, Production, Uat",
+    "Frontend, Backend",
+    "30",
+    "Paste folder path",
+    "Find repository…",
+    "Find branch…",
+    "Leave blank to keep saved GitHub token",
+    "Your name · check-status notifications",
+    "Optional deployer comment, added to the sheet",
+    "Your deployer tag · khantil, ronak or yash",
+];
 impl Desk {
-    fn new(cfg: Settings, w: &mut Window, cx: &mut Context<Self>) -> Self {
-        let fields: Vec<_> = [
-            "Project name",
-            "Branch",
-            "Your name",
-            "YYYY-MM-DD",
-            "Optional notes",
-            "https://script.google.com/macros/s/…/exec",
-            "Leave blank to keep saved key",
-            "Stage, Production, Uat",
-            "Frontend, Backend",
-            "30",
-            "Paste folder path",
-            "Find repository…",
-            "Find branch…",
-            "Leave blank to keep saved GitHub token",
-            "Your name · check-status notifications",
-            "Optional deployer comment, added to the sheet",
-        ]
-        .into_iter()
-        .enumerate()
-        .map(|(i, h)| {
-            let value = match i {
-                5 => cfg.url.clone(),
-                7 => cfg.environments.clone(),
-                8 => cfg.sides.clone(),
-                9 => cfg.count.to_string(),
-                14 => cfg.notify_name.clone(),
-                _ => String::new(),
-            };
-            cx.new(|cx| {
-                InputState::new(w, cx)
-                    .placeholder(h)
-                    .masked(i == 6 || i == 13)
-                    .default_value(value)
-            })
+    fn field_value(cfg: &Settings, i: usize) -> String {
+        match i {
+            5 => cfg.url.clone(),
+            7 => cfg.environments.clone(),
+            8 => cfg.sides.clone(),
+            9 => cfg.count.to_string(),
+            14 => cfg.notify_name.clone(),
+            16 => cfg.deployer_handle.clone(),
+            _ => String::new(),
+        }
+    }
+    fn new_field(
+        i: usize,
+        value: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        cx.new(|cx| {
+            InputState::new(w, cx)
+                .placeholder(FIELD_HINTS[i])
+                .masked(i == 6 || i == 13)
+                .default_value(value)
         })
-        .collect();
+    }
+    fn new(cfg: Settings, w: &mut Window, cx: &mut Context<Self>) -> Self {
+        let fields: Vec<_> = (0..FIELD_HINTS.len())
+            .map(|i| Self::new_field(i, Self::field_value(&cfg, i), w, cx))
+            .collect();
         cx.subscribe(&fields[12], |_, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 cx.notify()
@@ -252,6 +263,7 @@ impl Desk {
             shown_toasts: Default::default(),
             notice_busy: Default::default(),
             notice_errors: Default::default(),
+            tags: Default::default(),
         };
         notify::reset();
         desk.start_auto_update(cx);
@@ -351,7 +363,10 @@ impl Desk {
         for row in &self.pending {
             let deployed_done = status_done(&row.deployed_status);
             let check_done = status_done(&row.check_status);
-            if self.cfg.deployer_mode && !deployed_done {
+            if self.cfg.deployer_mode
+                && !deployed_done
+                && targets_deployer(row, &self.cfg.deployer_handle)
+            {
                 let key = notice_key(NoticeKind::Deploy, row);
                 if !self.cfg.dismissed.contains(&key) {
                     desired.push(Notice {
@@ -617,7 +632,11 @@ impl Desk {
             .filter(|row| {
                 let deployed = status_done(&row.deployed_status);
                 match kind {
-                    NoticeKind::Deploy => self.cfg.deployer_mode && !deployed,
+                    NoticeKind::Deploy => {
+                        self.cfg.deployer_mode
+                            && !deployed
+                            && targets_deployer(row, &self.cfg.deployer_handle)
+                    }
                     NoticeKind::Check => {
                         deployed
                             && !status_done(&row.check_status)
@@ -632,6 +651,7 @@ impl Desk {
     /// Clear submission-specific fields so the next deployment starts fresh.
     fn start_new_record(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
         self.success = None;
+        self.tags.clear();
         self.picks[0].clear();
         self.picks[2].clear();
         self.build_manual = false;
@@ -1109,28 +1129,18 @@ impl Desk {
                 self.picking_branch = None;
                 self.review = None;
                 self.settings = true;
-                for (i, v) in [
-                    self.cfg.url.clone(),
-                    String::new(),
-                    self.cfg.environments.clone(),
-                    self.cfg.sides.clone(),
-                    self.cfg.count.to_string(),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    self.set(i + 5, v, w, cx)
+                // Fresh inputs start unscrolled with the cursor at the start;
+                // set_value on a laid-out input leaves long values scrolled off.
+                for i in [5, 6, 7, 8, 9, 13, 14, 16] {
+                    let value = if matches!(i, 6 | 13) {
+                        String::new()
+                    } else {
+                        Self::field_value(&self.cfg, i)
+                    };
+                    self.fields[i] = Self::new_field(i, value, w, cx);
                 }
-                self.set(13, String::new(), w, cx);
-                self.set(14, self.cfg.notify_name.clone(), w, cx);
-                // set_value leaves single-line cursors at the end, which scrolls
-                // long values out of view. Park every cursor at the start; the
-                // last one (Web app URL) keeps focus.
-                for i in [14, 13, 9, 8, 7, 6, 5] {
-                    self.fields[i].update(cx, |f, cx| {
-                        f.set_cursor_position(gpui_component::input::Position::new(0, 0), w, cx)
-                    });
-                }
+                // Focus the Web app URL.
+                self.fields[5].update(cx, |f, cx| f.focus(w, cx));
             }
             Action::Back => {
                 if !self.settings {
@@ -1148,6 +1158,15 @@ impl Desk {
                 let sides = self.val(8, cx);
                 let n = self.val(9, cx).parse::<usize>().unwrap_or(0);
                 let notify_name = self.val(14, cx);
+                let handle = self
+                    .val(16, cx)
+                    .trim()
+                    .trim_start_matches('@')
+                    .to_lowercase();
+                ensure!(
+                    handle.is_empty() || DEPLOYERS.iter().any(|d| d.to_lowercase() == handle),
+                    "Deployer tag must be khantil, ronak or yash (or blank)."
+                );
                 ensure!(
                     (5..=200).contains(&n)
                         && choices(&env).next().is_some()
@@ -1168,6 +1187,7 @@ impl Desk {
                 self.cfg.sides = sides;
                 self.cfg.count = n;
                 self.cfg.notify_name = notify_name;
+                self.cfg.deployer_handle = handle;
                 self.cfg.save()?;
                 self.sync_notices(cx);
                 self.refresh_pending(cx);
@@ -1224,7 +1244,7 @@ impl Desk {
                  "frontendBackend": self.picks[1],
                  "buildRequired": self.picks[2],
                  "commitId": c.short,
-                 "additionalComments": self.val(4,cx),
+                 "additionalComments": tagged_notes(&self.tags, &self.val(4,cx)),
                  "toBeDeployedOn": date(&self.val(3,cx))?,
                  "requestDate": date("today")?
                 });
@@ -1291,6 +1311,11 @@ impl Desk {
                 self.notices_open = false;
                 self.refresh_pending(cx);
             }
+            Action::Tag(name) => {
+                if !self.tags.remove(&name) {
+                    self.tags.insert(name);
+                }
+            }
             Action::NoticeTab(kind) => self.notice_tab = kind,
             Action::RefreshNotices => self.refresh_pending(cx),
             Action::MarkSelected => {
@@ -1339,10 +1364,10 @@ impl Desk {
             Action::OpenNotices => Some(I::Bell),
             Action::RefreshNotices => Some(I::Redo2),
             Action::DismissNotice(_) => Some(I::Close),
-            Action::Pick(_, _) if on => Some(I::Check),
+            Action::Pick(_, _) | Action::Tag(_) if on => Some(I::Check),
             _ => None,
         };
-        let active = on && matches!(a, Action::Pick(_, _));
+        let active = on && matches!(a, Action::Pick(_, _) | Action::Tag(_));
         let light = on && !active;
         row()
             .id(id.into())
@@ -1397,9 +1422,12 @@ impl Desk {
         col()
             .flex_1()
             .min_w_0()
+            .w_full()
             .gap_1()
             .child(caption(name))
-            .child(Input::new(&self.fields[i]).disabled(self.busy))
+            // A definite width keeps the text element from measuring 0px wide,
+            // which scrolls every typed character out of view.
+            .child(Input::new(&self.fields[i]).w_full().disabled(self.busy))
     }
     fn options(&self, i: usize, title: &str, values: &str, cx: &Context<Self>) -> Div {
         let current = if i == 3 {
@@ -1545,6 +1573,8 @@ impl Desk {
             };
             return base.child(title("Connection")).child(label("Use your team’s Google Apps Script deployment. The key is stored in your system credential manager."))
  .child(self.field(5,"Web app URL")).child(self.field(6,"Team key")).child(self.field(7,"Environments · comma separated")).child(self.field(8,"Application sides · comma separated")).child(self.field(9,"Recent commits · 5 to 200, applied on refresh"))
+ .child(self.field(16,"Your deployer tag · deployer mode"))
+ .child(label("Set to khantil, ronak or yash. Requests tagged to someone else are hidden from you; untagged requests still go to every deployer. If blank, tagged requests are not shown."))
  .child(self.field(14,"Your name · check-status notifications"))
  .child(label("Optional. Leave blank to use the Deployer field in the new-deployment form. Rows whose Deployer Name matches get a check reminder once Deployed Status is Done."))
  .when_some(self.pending_error.as_ref(), |b, error| b.child(warn(&format!("Notification sync failed: {error}"))))
@@ -1681,6 +1711,20 @@ impl Desk {
                         )),
                 )
                 .child(self.field(4, "Additional comments · optional"))
+                .child(
+                    col()
+                        .gap_2()
+                        .child(caption("Tag deployer · optional, only tagged deployers are notified"))
+                        .child(row().flex_wrap().children(DEPLOYERS.iter().map(|d| {
+                            self.btn(
+                                format!("tag-{d}"),
+                                format!("@{}", d.to_lowercase()),
+                                Action::Tag((*d).to_string()),
+                                self.tags.contains(*d),
+                                cx,
+                            )
+                        }))),
+                )
                 .child(row().justify_end().child(self.btn(
                     "review",
                     "Review deployment",
@@ -2592,6 +2636,19 @@ impl Render for Desk {
                 )
                 .when(locked, |b| b.opacity(0.45).occlude()),
         );
+        // Inputs size their text area as a percentage of their parent. Taffy
+        // resolves that to 0px (or shrink-wraps the box) unless some ancestor
+        // has a definite width, which scrolls every typed character out of
+        // view. Give the page panel a pixel width from the space left beside
+        // the repository and commit columns.
+        let side_w = if compact { 220. } else { 268. };
+        let commit_w = if self.loading.is_none() && self.repo.is_some() {
+            if compact { 225. } else { 294. }
+        } else {
+            0.
+        };
+        let panel_w =
+            (f32::from(w.viewport_size().width) - side_w - commit_w - 16.).clamp(280., 740.);
         let mut body = div().flex().flex_1().min_h_0().child(side);
         if self.loading.is_some() {
             body = body.child(skeleton());
@@ -2680,9 +2737,7 @@ impl Render for Desk {
                             .child(
                                 row().justify_center().child(
                                     div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .max_w(px(740.))
+                                        .w(px(panel_w))
                                         .p(if compact { px(18.) } else { px(30.) })
                                         .child(self.panel(cx)),
                                 ),

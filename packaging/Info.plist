@@ -6,7 +6,7 @@
   <key>CFBundleIdentifier</key><string>com.mihirgala.deployment-log</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleVersion</key><string>1</string>
-  <key>CFBundleShortVersionString</key><string>0.3.4</string>
+  <key>CFBundleShortVersionString</key><string>0.3.5</string>
   <key>CFBundleIconFile</key><string>icon.icns</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict></plist>

@@ -23,8 +23,54 @@ pub struct Settings {
     pub defaults: std::collections::BTreeMap<PathBuf, [String; 3]>,
     pub deployer_mode: bool,
     pub notify_name: String,
+    /// This deployer's tag (e.g. "khantil"); rows tagged to others skip them.
+    pub deployer_handle: String,
     pub dismissed: std::collections::BTreeSet<String>,
     pub start_at_login: bool,
+}
+
+/// Deployers that can be tagged on a request, written to Notes as `@name`.
+pub const DEPLOYERS: [&str; 3] = ["Khantil", "Ronak", "Yash"];
+
+fn handle_key(value: &str) -> String {
+    value.trim().trim_start_matches('@').to_lowercase()
+}
+
+/// Known deployers tagged with `@name` anywhere in `text`.
+pub fn tags_in(text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for word in text.split_whitespace() {
+        if let Some(name) = word.strip_prefix('@') {
+            let key = name.trim_end_matches(|c: char| !c.is_alphanumeric());
+            let key = key.to_lowercase();
+            if DEPLOYERS.iter().any(|d| d.to_lowercase() == key) && !found.contains(&key) {
+                found.push(key);
+            }
+        }
+    }
+    found
+}
+
+/// Notes with the chosen deployer tags prefixed (`@khantil @ronak note`).
+pub fn tagged_notes(tags: &std::collections::BTreeSet<String>, notes: &str) -> String {
+    let prefix = DEPLOYERS
+        .iter()
+        .filter(|d| tags.contains(**d))
+        .map(|d| format!("@{}", d.to_lowercase()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    match (prefix.is_empty(), notes.trim().is_empty()) {
+        (true, _) => notes.to_string(),
+        (false, true) => prefix,
+        (false, false) => format!("{prefix} {}", notes.trim()),
+    }
+}
+
+/// Whether a deployment request should notify the deployer with `handle`.
+/// Untagged requests go to every deployer; tagged ones only to those tagged.
+pub fn targets_deployer(row: &PendingRow, handle: &str) -> bool {
+    let tags = tags_in(&row.additional_comments);
+    tags.is_empty() || tags.contains(&handle_key(handle))
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -38,6 +84,7 @@ impl Default for Settings {
             defaults: Default::default(),
             deployer_mode: false,
             notify_name: String::new(),
+            deployer_handle: String::new(),
             dismissed: Default::default(),
             start_at_login: true,
         }
@@ -170,6 +217,8 @@ pub struct PendingRow {
     pub request_date: String,
     #[serde(rename = "toBeDeployedOn", default)]
     pub to_be_deployed_on: String,
+    #[serde(rename = "additionalComments", default)]
+    pub additional_comments: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -772,6 +821,23 @@ mod tests {
         let body = log_payload(record.clone(), false);
         assert_eq!(body, json!({"action":"log","force":false,"record":record}));
         assert_eq!(log_payload(record, true)["force"], true);
+    }
+    #[test]
+    fn deployer_tags_target_notifications() {
+        let tags: std::collections::BTreeSet<String> =
+            ["Khantil".to_string(), "Yash".to_string()].into();
+        assert_eq!(tagged_notes(&tags, "ship it"), "@khantil @yash ship it");
+        assert_eq!(tagged_notes(&tags, ""), "@khantil @yash");
+        assert_eq!(tagged_notes(&Default::default(), "plain"), "plain");
+        assert_eq!(tags_in("@Khantil, @bob please @yash"), ["khantil", "yash"]);
+        let row = |notes: &str| PendingRow {
+            additional_comments: notes.into(),
+            ..Default::default()
+        };
+        assert!(targets_deployer(&row("no tags"), "ronak"));
+        assert!(targets_deployer(&row("@khantil go"), "@Khantil"));
+        assert!(!targets_deployer(&row("@khantil go"), "ronak"));
+        assert!(!targets_deployer(&row("@khantil go"), ""));
     }
     #[test]
     fn notification_contract() {

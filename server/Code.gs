@@ -228,6 +228,7 @@ function pending_(ss) {
         commitId: field_(r, c.commitId),
         deployerName: field_(r, c.deployerName),
         deployerComments: field_(r, c.deployerComments),
+        additionalComments: field_(r, c.additionalComments),
         requestDate: dateValue_(r, c.requestDate, tz),
         toBeDeployedOn: dateValue_(r, c.toBeDeployedOn, tz),
         deployedStatus: deployed,

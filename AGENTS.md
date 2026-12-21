@@ -9,6 +9,7 @@ Deployment Log is a standalone Rust + GPUI desktop client for the team's Google 
 ## Layout
 
 - Pending work page (`notices_page`, `notices_page_view`, `page_rows`, `mark_rows`): bell popup "View all" opens tabs for pending deployments/confirmations built from `Desk.pending` (not filtered by dismissals), with checkboxes, bulk marking, and an optional deployer comment (`fields[15]`) sent as `comment` in `markDeployed` and written by `server/Code.gs` to Deployer Comments. Redeploy the Apps Script when `Code.gs` changes.
+- Deployer tagging: `@khantil`/`@ronak`/`@yash` are written as a prefix of Notes (`additionalComments`); `Settings.deployer_handle` (Connection field 16) is the deployer's own tag. `core::targets_deployer` gates Deploy notices in `sync_notices` and `page_rows` (untagged rows go to everyone; tagged rows only to tagged handles; a blank handle sees none of the tagged rows). `Code.gs` `pending_` returns `additionalComments`; redeploy it. `Desk.tags` is cleared by `start_new_record`.
 - `src/main.rs` — GPUI UI, `Desk` state, `Action` dispatch, auto-update scheduler and UI, `start_new_record`.
 - `src/core.rs` — Git discovery and history, settings, keyring credentials, Apps Script HTTP calls, review/log logic, most tests.
 - `src/notify.rs` — system notifications for deployer mode: Windows reminder toasts, Linux `notify-rust` (resident, with actions), macOS `mac-notification-sys`; the in-app bell is the source of truth and a system dismiss never dismisses the in-app item.
@@ -36,7 +37,7 @@ Release builds self-update from GitHub Releases. Extend `src/update.rs` and the 
 
 ### Runtime behavior
 
-- `update::VERSION` is `DEPLOYMENT_LOG_VERSION` when set, otherwise `CARGO_PKG_VERSION` (currently `0.3.4`). `build.rs` forwards a non-empty `DEPLOYMENT_LOG_VERSION`; CI sets it to the tag name on `v*` tag builds (`v1.2.3` becomes `1.2.3`) and to an empty string on branch/PR builds, which falls back to the Cargo version.
+- `update::VERSION` is `DEPLOYMENT_LOG_VERSION` when set, otherwise `CARGO_PKG_VERSION` (currently `0.3.5`). `build.rs` forwards a non-empty `DEPLOYMENT_LOG_VERSION`; CI sets it to the tag name on `v*` tag builds (`v1.2.3` becomes `1.2.3`) and to an empty string on branch/PR builds, which falls back to the Cargo version.
 - `Desk::new` calls `start_auto_update`. When `update::install_enabled()` is true, it checks at launch and then every `update::CHECK_INTERVAL` (6 hours) while the app is open. The loop stops once a version is staged (`Ready`) or an install attempt fails with a version (`Failed { version: Some(..) }`); check failures (`Failed { version: None, .. }`) keep retrying each interval.
 - `install_enabled()` is true in release builds, and in development builds only when `DEPLOYMENT_LOG_ALLOW_DEV_UPDATE` is set non-empty. Without it, development builds skip the auto loop; the manual Connection → "Check for updates" button still checks but stops at `Available` (shows version and release page, never installs). Setting `DEPLOYMENT_LOG_ALLOW_DEV_UPDATE=1` lets a `cargo run` dev binary be replaced by the downloaded release asset, so use it only when that is intended.
 - Manual check (`Action::CheckUpdate`) is ignored while `Checking`, `Installing` or `Ready`. `Action::Restart` calls `update::restart()` (spawns the current exe with the same args except `--browse`, `CREATE_NO_WINDOW` on Windows) and then quits.
@@ -62,7 +63,7 @@ Release builds self-update from GitHub Releases. Extend `src/update.rs` and the 
 
 ### Releases
 
-- Version is kept in `Cargo.toml`, `Cargo.lock` and `packaging/Info.plist` (currently all `0.3.4`). For the next version bump those files together; refresh `Cargo.lock` with a non-`--locked` cargo command once, then return to `--locked`. CI overrides the macOS bundle version from the tag (or Cargo.toml for non-tag builds) and embeds the tag version in tag builds.
+- Version is kept in `Cargo.toml`, `Cargo.lock` and `packaging/Info.plist` (currently all `0.3.5`). For the next version bump those files together; refresh `Cargo.lock` with a non-`--locked` cargo command once, then return to `--locked`. CI overrides the macOS bundle version from the tag (or Cargo.toml for non-tag builds) and embeds the tag version in tag builds.
 - Publish with `git tag v0.3.5 && git push origin v0.3.5`. Tags must start with `v` and parse as a version. The `release` job waits for all three builds, downloads artifacts, renames the Windows exe to `deployment-log-windows-x64.exe`, generates `SHA256SUMS.txt`, and creates or updates (uploads with `--clobber`) the GitHub Release. Hyphenated tags are marked prerelease.
 - Builds before 0.2.0 have no updater, so one manual install of a 0.3.0+ build is required before auto-updates work; later releases install automatically. A live check before any release is published correctly reports "No published release was found…".
 
@@ -86,6 +87,7 @@ Release builds self-update from GitHub Releases. Extend `src/update.rs` and the 
 ## Other invariants
 
 - The app only records deployments; never add code that runs builds, installs packages, pushes commits or deploys.
+- Text inputs (`gpui-component` `Input`) size their text area as 100% of their parent. If no ancestor has a definite width, it measures 0px (or the box shrink-wraps) and every typed character scrolls out of view. The page panel therefore gets a pixel width (`panel_w` in `render`, viewport minus the repository and commit columns, max 740) and `field()` uses `w_full()`. Keep a definite-width ancestor over any new input; never fix this with `set_value`/cursor parking.
 - Icons are discovered locally only; never fetch remote icons.
 - Settings save atomically (temp file + rename) to `dirs::data_local_dir()/DeploymentLog/settings.json`. Secrets stay in the OS credential manager under service `DeploymentLog` (team key per deployment ID).
 - Keep `README.md`, `AGENTS.md` and `CLAUDE.md` current when changing behavior covered here.
