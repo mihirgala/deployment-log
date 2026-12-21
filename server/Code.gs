@@ -76,7 +76,7 @@ function doPost(e) {
     if (!key) return json_({ ok: false, error: 'TEAM_KEY is not set in Script Properties.' });
     if (body.key !== key) return json_({ ok: false, error: 'Invalid team key.' });
 
-    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var ss = SpreadsheetApp.openById('1q6hbsZGwTI63gxmQhwjEUtAPMiXGO3ImPIGxaPZArUg');
     if (body.action === 'lastCommit') return json_(lastCommit_(ss, body));
     if (body.action === 'pending') return json_(pending_(ss));
     if (body.action === 'log' || body.action === 'markDeployed' || body.action === 'markChecked') {

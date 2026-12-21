@@ -67,10 +67,10 @@ pub fn tagged_notes(tags: &std::collections::BTreeSet<String>, notes: &str) -> S
 }
 
 /// Whether a deployment request should notify the deployer with `handle`.
-/// Untagged requests go to every deployer; tagged ones only to those tagged.
+/// Only the tagged deployers are notified; an untagged request notifies no one.
 pub fn targets_deployer(row: &PendingRow, handle: &str) -> bool {
     let tags = tags_in(&row.additional_comments);
-    tags.is_empty() || tags.contains(&handle_key(handle))
+    tags.contains(&handle_key(handle))
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -834,7 +834,7 @@ mod tests {
             additional_comments: notes.into(),
             ..Default::default()
         };
-        assert!(targets_deployer(&row("no tags"), "ronak"));
+        assert!(!targets_deployer(&row("no tags"), "ronak"));
         assert!(targets_deployer(&row("@khantil go"), "@Khantil"));
         assert!(!targets_deployer(&row("@khantil go"), "ronak"));
         assert!(!targets_deployer(&row("@khantil go"), ""));

@@ -1234,6 +1234,11 @@ impl Desk {
                         && self.picks.iter().all(|v| !v.is_empty()),
                     "Enter project, branch and deployer, then select environment, side and build on server."
                 );
+                let notes = tagged_notes(&self.tags, &self.val(4, cx));
+                ensure!(
+                    !tags_in(&notes).is_empty(),
+                    "Tag at least one deployer (@khantil, @ronak or @yash)."
+                );
                 let url = self.cfg.url.clone();
 
                 let record = json!({
@@ -1244,7 +1249,7 @@ impl Desk {
                  "frontendBackend": self.picks[1],
                  "buildRequired": self.picks[2],
                  "commitId": c.short,
-                 "additionalComments": tagged_notes(&self.tags, &self.val(4,cx)),
+                 "additionalComments": notes,
                  "toBeDeployedOn": date(&self.val(3,cx))?,
                  "requestDate": date("today")?
                 });
@@ -1574,7 +1579,7 @@ impl Desk {
             return base.child(title("Connection")).child(label("Use your team’s Google Apps Script deployment. The key is stored in your system credential manager."))
  .child(self.field(5,"Web app URL")).child(self.field(6,"Team key")).child(self.field(7,"Environments · comma separated")).child(self.field(8,"Application sides · comma separated")).child(self.field(9,"Recent commits · 5 to 200, applied on refresh"))
  .child(self.field(16,"Your deployer tag · deployer mode"))
- .child(label("Set to khantil, ronak or yash. Requests tagged to someone else are hidden from you; untagged requests still go to every deployer. If blank, tagged requests are not shown."))
+ .child(label("Set to khantil, ronak or yash. You are only notified of requests tagged to you; untagged requests, and requests tagged to someone else, notify no one. If blank, you receive no requests."))
  .child(self.field(14,"Your name · check-status notifications"))
  .child(label("Optional. Leave blank to use the Deployer field in the new-deployment form. Rows whose Deployer Name matches get a check reminder once Deployed Status is Done."))
  .when_some(self.pending_error.as_ref(), |b, error| b.child(warn(&format!("Notification sync failed: {error}"))))
@@ -1714,7 +1719,7 @@ impl Desk {
                 .child(
                     col()
                         .gap_2()
-                        .child(caption("Tag deployer · optional, only tagged deployers are notified"))
+                        .child(caption("Tag deployer · required, only tagged deployers are notified"))
                         .child(row().flex_wrap().children(DEPLOYERS.iter().map(|d| {
                             self.btn(
                                 format!("tag-{d}"),
