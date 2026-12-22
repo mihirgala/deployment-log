@@ -22,6 +22,10 @@ Turn on **Deployer mode** in the header to be notified of new deployment request
 
 The bell popup has a **View all** button that opens the **Pending work** page with two tabs: **Pending deployments** (requests waiting for you as deployer) and **Pending confirmations** (your own requests that are deployed and waiting for your check). Tick one or more rows (or Select all) and mark them together. On the deployments tab you can add an optional deployer comment, which is written to the sheet's Deployer Comments column (appended with ` | ` if a note exists). This needs the updated `server/Code.gs` deployed.
 
+## Pending requests
+
+The **Pending requests** button in the header lists requests that are not yet both deployed and checked, newest first, covering this month and last month (up to 200 rows). It works with Deployer mode on or off and has two tabs: **Made by you** (rows whose Deployer Name matches **Your name** in Connection, or the Deployer field if that is blank, or before a repository is open, the Deployer name saved on most repositories) and **All**. Each row shows whether it is waiting to deploy or awaiting a check, and **Open row** opens it in Google Sheets. The list is read-only and refreshes every 10 seconds.
+
 ## Running in the background
 
 Closing the window does not quit Deployment Log: it keeps running in the system tray (menu bar on macOS) so deployer notifications keep arriving. Click the tray icon, or choose **Open Deployment Log**, to bring the window back; **Quit Deployment Log** in the tray menu is the only way to exit. Launching the app again while it is running just shows the existing window. On macOS the Dock icon disappears while the window is closed (menu-bar only) and returns when you reopen it.

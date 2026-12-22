@@ -61,10 +61,21 @@ enum Action {
     MarkNotice(String),
     DismissNotice(String),
     OpenNotices,
+    OpenRequests,
+    /// `true` shows only requests made by this user.
+    RequestTab(bool),
+    OpenRow(String),
     NoticeTab(NoticeKind),
     MarkSelected,
     RefreshNotices,
     Tag(String),
+}
+
+/// Full-panel list shown in place of the deployment form.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListPage {
+    Work,
+    Requests,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,13 +105,6 @@ fn notice_key(kind: NoticeKind, row: &PendingRow) -> String {
         row.row,
         row.commit_id
     )
-}
-fn normalized_name(value: &str) -> String {
-    value
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
 }
 fn status_done(value: &str) -> bool {
     value.trim().eq_ignore_ascii_case("done")
@@ -160,7 +164,8 @@ struct Desk {
     pending_error: Option<String>,
     notices: Vec<Notice>,
     notices_open: bool,
-    notices_page: bool,
+    list_page: Option<ListPage>,
+    requests_mine: bool,
     notice_tab: NoticeKind,
     notice_selected: std::collections::BTreeSet<String>,
     shown_toasts: std::collections::BTreeSet<String>,
@@ -257,7 +262,8 @@ impl Desk {
             pending_error: None,
             notices: Vec::new(),
             notices_open: false,
-            notices_page: false,
+            list_page: None,
+            requests_mine: true,
             notice_tab: NoticeKind::Deploy,
             notice_selected: Default::default(),
             shown_toasts: Default::default(),
@@ -274,9 +280,14 @@ impl Desk {
     fn notification_identity(&self, cx: &App) -> String {
         let configured = self.cfg.notify_name.trim();
         if !configured.is_empty() {
-            configured.to_string()
+            return configured.to_string();
+        }
+        let typed = self.val(2, cx);
+        if !typed.trim().is_empty() {
+            typed
         } else {
-            self.val(2, cx)
+            // No repository is open yet, so the Deployer field is still empty.
+            self.cfg.saved_deployer().unwrap_or_default().to_string()
         }
     }
     fn start_notification_loop(&mut self, cx: &mut Context<Self>) {
@@ -979,7 +990,7 @@ impl Desk {
                     self.check_build(cx);
                 }
                 self.settings = false;
-                self.notices_page = false;
+                self.list_page = None;
                 self.review = None;
                 self.success = None;
                 self.cfg.save()?;
@@ -1014,7 +1025,7 @@ impl Desk {
                 | Action::Choose(_)
                 | Action::Review
         ) {
-            self.notices_page = false;
+            self.list_page = None;
         }
         if self.busy
             || (self.loading.is_some() && !matches!(a, Action::Load(_) | Action::Restart))
@@ -1144,7 +1155,7 @@ impl Desk {
             }
             Action::Back => {
                 if !self.settings {
-                    self.notices_page = false;
+                    self.list_page = None;
                 }
                 self.settings = false;
                 self.review = None;
@@ -1287,14 +1298,10 @@ impl Desk {
             }
             Action::Sheet => {
                 let url = self.success.as_ref().unwrap()["url"].as_str().unwrap_or("");
-                ensure!(
-                    url.starts_with("https://docs.google.com/spreadsheets/"),
-                    "No Google Sheets link returned."
-                );
-                cx.open_url(url)
+                open_sheet(url, cx)?
             }
             Action::New => {
-                self.notices_page = false;
+                self.list_page = None;
                 self.start_new_record(w, cx)?
             }
             Action::CheckUpdate => {
@@ -1309,13 +1316,19 @@ impl Desk {
             Action::ToggleStartAtLogin => self.toggle_start_at_login(cx),
             Action::MarkNotice(key) => self.mark_notice(&key, None, cx),
             Action::DismissNotice(key) => self.dismiss_notice(&key, cx),
-            Action::OpenNotices => {
-                self.notices_page = true;
+            Action::OpenNotices | Action::OpenRequests => {
+                self.list_page = Some(if matches!(a, Action::OpenRequests) {
+                    ListPage::Requests
+                } else {
+                    ListPage::Work
+                });
                 self.settings = false;
                 self.review = None;
                 self.notices_open = false;
                 self.refresh_pending(cx);
             }
+            Action::RequestTab(mine) => self.requests_mine = mine,
+            Action::OpenRow(url) => open_sheet(&url, cx)?,
             Action::Tag(name) => {
                 if !self.tags.remove(&name) {
                     self.tags.insert(name);
@@ -1359,7 +1372,7 @@ impl Desk {
             Action::Settings => Some(I::Settings2),
             Action::Review => Some(I::ArrowRight),
             Action::Load(_) | Action::Branch(_, _) => Some(I::Redo2),
-            Action::Sheet => Some(I::ExternalLink),
+            Action::Sheet | Action::OpenRow(_) => Some(I::ExternalLink),
             Action::Submit => Some(I::Check),
             Action::Restart => Some(I::ArrowUp),
             Action::CheckUpdate => Some(I::Redo2),
@@ -1594,8 +1607,10 @@ impl Desk {
  .child(label(&self.update_summary()))
  .child(row().child(self.btn("check-updates", check_label, check_action, false, cx)));
         }
-        if self.notices_page {
-            return self.notices_page_view(base, cx);
+        match self.list_page {
+            Some(ListPage::Work) => return self.notices_page_view(base, cx),
+            Some(ListPage::Requests) => return self.requests_page_view(base, cx),
+            None => {}
         }
         if let Some(v) = &self.success {
             return base
@@ -2129,6 +2144,138 @@ impl Desk {
                 selected > 0 && !any_busy,
                 cx,
             )))
+    }
+    /// Read-only list of every open request, or only the ones this user made.
+    fn requests_page_view(&self, base: Div, cx: &Context<Self>) -> Div {
+        let identity = self.notification_identity(cx);
+        let mine_count = self
+            .pending
+            .iter()
+            .filter(|row| requested_by(row, &identity))
+            .count();
+        let mine = self.requests_mine;
+        let rows: Vec<&PendingRow> = self
+            .pending
+            .iter()
+            .filter(|row| !mine || requested_by(row, &identity))
+            .collect();
+        let tab = |id: &'static str, text: String, value: bool| {
+            self.btn(id, text, Action::RequestTab(value), mine == value, cx)
+        };
+        let mut list = col().gap_2();
+        if rows.is_empty() {
+            list = list.child(label(if self.cfg.url.is_empty() {
+                "Set up Connection to see pending requests."
+            } else if mine && identity.trim().is_empty() {
+                "Set Your name in Connection to see the requests you made."
+            } else if mine {
+                "You have no pending requests."
+            } else {
+                "No pending requests."
+            }));
+        }
+        for (i, pending_row) in rows.into_iter().enumerate() {
+            let (status, accent) = if status_done(&pending_row.deployed_status) {
+                ("Deployed · awaiting check", 0x34d399)
+            } else {
+                ("Waiting to deploy", 0xfbbf24)
+            };
+            let meta = [
+                ("", pending_row.environment.as_str()),
+                ("", pending_row.branch.as_str()),
+                ("By ", pending_row.deployer_name.as_str()),
+                ("Requested ", pending_row.request_date.as_str()),
+                ("Deploy on ", pending_row.to_be_deployed_on.as_str()),
+            ]
+            .into_iter()
+            .filter(|(_, value)| !value.is_empty())
+            .map(|(prefix, value)| format!("{prefix}{value}"))
+            .collect::<Vec<_>>()
+            .join(" · ");
+            list =
+                list.child(
+                    row()
+                        .items_start()
+                        .gap_3()
+                        .p_3()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(LINE))
+                        .bg(rgb(0x151517))
+                        .child(
+                            col()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xfafafa))
+                                        .child(format!(
+                                            "{} · {}",
+                                            pending_row.project,
+                                            if pending_row.commit_id.is_empty() {
+                                                "no commit".to_string()
+                                            } else {
+                                                pending_row.commit_id.chars().take(7).collect()
+                                            }
+                                        )),
+                                )
+                                .child(div().text_xs().text_color(rgb(accent)).child(status))
+                                .child(div().text_xs().text_color(rgb(0x8b8b98)).child(format!(
+                                    "{meta} · {} · Row {}",
+                                    pending_row.sheet, pending_row.row
+                                )))
+                                .when(!pending_row.additional_comments.is_empty(), |b| {
+                                    b.child(div().text_xs().text_color(rgb(0xa1a1aa)).child(
+                                        format!("Notes: {}", pending_row.additional_comments),
+                                    ))
+                                })
+                                .when(!pending_row.deployer_comments.is_empty(), |b| {
+                                    b.child(div().text_xs().text_color(rgb(0xa1a1aa)).child(
+                                        format!("Deployer note: {}", pending_row.deployer_comments),
+                                    ))
+                                }),
+                        )
+                        .when(!pending_row.url.is_empty(), |b| {
+                            b.child(self.btn(
+                                format!("request-open-{i}"),
+                                "Open row",
+                                Action::OpenRow(pending_row.url.clone()),
+                                false,
+                                cx,
+                            ))
+                        }),
+                );
+        }
+        base.child(title("Pending requests"))
+            .child(label(
+                "Requests that are not yet both deployed and checked, newest first.",
+            ))
+            .child(
+                row()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(tab("tab-mine", format!("Made by you · {mine_count}"), true))
+                    .child(tab(
+                        "tab-all",
+                        format!("All · {}", self.pending.len()),
+                        false,
+                    ))
+                    .child(div().flex_1())
+                    .child(self.btn(
+                        "requests-refresh",
+                        "Refresh",
+                        Action::RefreshNotices,
+                        false,
+                        cx,
+                    ))
+                    .child(self.btn("requests-back", "Back", Action::Back, false, cx)),
+            )
+            .when_some(self.pending_error.as_ref(), |b, error| {
+                b.child(warn(&format!("Sync failed: {error}")))
+            })
+            .child(list)
     }
     fn notification_card(&self, notice: &Notice, cx: &Context<Self>) -> Div {
         let pending_row = &notice.row;
@@ -2833,6 +2980,15 @@ impl Render for Desk {
                         self.cfg.deployer_mode,
                         cx,
                     ))
+                    .when(!locked, |b| {
+                        b.child(self.btn(
+                            "requests",
+                            "Pending requests",
+                            Action::OpenRequests,
+                            false,
+                            cx,
+                        ))
+                    })
                     .child(self.notification_bell(cx))
                     .when(!locked, |b| {
                         b.child(self.btn("config", "Connection", Action::Settings, false, cx))
@@ -2910,6 +3066,15 @@ async fn run_update(this: WeakEntity<Desk>, cx: &mut AsyncApp) {
             });
         }
     }
+}
+/// Opens a row link, only if it points at Google Sheets.
+fn open_sheet(url: &str, cx: &App) -> Result<()> {
+    ensure!(
+        url.starts_with("https://docs.google.com/spreadsheets/"),
+        "No Google Sheets link returned."
+    );
+    cx.open_url(url);
+    Ok(())
 }
 /// The workspace argument, ignoring the launcher flags.
 fn launch_target() -> Option<std::ffi::OsString> {

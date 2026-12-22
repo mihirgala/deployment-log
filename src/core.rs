@@ -91,6 +91,19 @@ impl Default for Settings {
     }
 }
 impl Settings {
+    /// The deployer name saved on the most repositories.
+    pub fn saved_deployer(&self) -> Option<&str> {
+        let mut counts = std::collections::BTreeMap::<&str, usize>::new();
+        for [_, user, _] in self.defaults.values() {
+            if !user.trim().is_empty() {
+                *counts.entry(user.trim()).or_default() += 1;
+            }
+        }
+        counts
+            .into_iter()
+            .max_by_key(|(_, count)| *count)
+            .map(|(name, _)| name)
+    }
     fn path() -> Result<PathBuf> {
         Ok(dirs::data_local_dir()
             .context("Missing app data directory")?
@@ -219,6 +232,20 @@ pub struct PendingRow {
     pub to_be_deployed_on: String,
     #[serde(rename = "additionalComments", default)]
     pub additional_comments: String,
+}
+
+pub fn normalized_name(value: &str) -> String {
+    value
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Whether `identity` is the person who logged `row`. A blank identity owns nothing.
+pub fn requested_by(row: &PendingRow, identity: &str) -> bool {
+    let identity = normalized_name(identity);
+    !identity.is_empty() && normalized_name(&row.deployer_name) == identity
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -842,6 +869,25 @@ mod tests {
     #[test]
     fn notification_contract() {
         assert_eq!(pending_payload(), json!({"action": "pending"}));
+        let mine = PendingRow {
+            deployer_name: "Asha  Rao".into(),
+            ..Default::default()
+        };
+        assert!(requested_by(&mine, " asha rao "));
+        assert!(!requested_by(&mine, "ronak"));
+        assert!(!requested_by(&PendingRow::default(), ""));
+        let mut cfg = Settings::default();
+        assert_eq!(cfg.saved_deployer(), None);
+        for (repo, user) in [
+            ("a", "Ravi"),
+            ("b", "Asha Rao"),
+            ("c", "Asha Rao"),
+            ("d", ""),
+        ] {
+            cfg.defaults
+                .insert(repo.into(), ["p".into(), user.into(), "Frontend".into()]);
+        }
+        assert_eq!(cfg.saved_deployer(), Some("Asha Rao"));
         let row: PendingRow = serde_json::from_value(json!({
             "sheet": "Dec'26",
             "row": 2,
