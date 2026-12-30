@@ -89,7 +89,7 @@ fn handle(message: &Value, settings: impl Fn() -> Result<Settings>) -> Option<Va
             "protocolVersion": params["protocolVersion"].as_str().unwrap_or(PROTOCOL),
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "deployment-log", "version": crate::update::VERSION},
-            "instructions": "Records deployment requests in the team's Google Sheet; it never builds, pushes or deploys. Call preview_deployment first, and call log_deployment only when the user asked for the request to be logged.",
+            "instructions": "Records deployment requests; never builds or deploys. Only log when the user asks: one log_deployment call is enough.",
         }),
         "ping" => json!({}),
         "tools/list" => json!({"tools": tools()}),
@@ -98,7 +98,7 @@ fn handle(message: &Value, settings: impl Fn() -> Result<Settings>) -> Option<Va
             let args = &params["arguments"];
             let outcome = settings().and_then(|cfg| call_tool(&cfg, name, args));
             let (text, is_error) = match outcome {
-                Ok(v) => (format!("{v:#}"), false),
+                Ok(v) => (v.to_string(), false),
                 Err(e) => (format!("{e:#}"), true),
             };
             json!({"content":[{"type":"text","text":text}],"isError":is_error})
@@ -108,52 +108,83 @@ fn handle(message: &Value, settings: impl Fn() -> Result<Settings>) -> Option<Va
     Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
 }
 
+// Every agent session pays for these definitions and results, so keep them short.
 fn tools() -> Value {
-    let repo = json!({"type":"string","description":"Absolute path of the Git repository (or a folder inside it)."});
-    let branch = json!({"type":"string","description":"Local or remote-tracking branch, e.g. main or origin/main. Defaults to the checked-out branch."});
-    let record = json!({
-        "repo": repo,
-        "branch": branch,
-        "commit": {"type":"string","description":"Hash (7+ characters) of the commit to deploy. Defaults to the branch tip in preview_deployment."},
-        "environment": {"type":"string","description":"One of the environments from repository_info."},
-        "side": {"type":"string","description":"Application side, one of the sides from repository_info."},
-        "deployers": {"type":"array","items":{"type":"string","enum": DEPLOYERS},"description":"Who to notify. At least one, unless notes already contain an @name."},
-        "notes": {"type":"string"},
-        "deploy_on": {"type":"string","description":"YYYY-MM-DD, today or tomorrow. Defaults to today; an empty string means on priority."},
-        "project": {"type":"string","description":"Project name as in the sheet. Defaults to the saved or folder name."},
-        "deployer_name": {"type":"string","description":"Name of the person requesting. Defaults to the saved or Git user name."},
-        "build_on_server": {"type":"string","enum":["Yes","No"],"description":"Defaults from the commit's .gitignore."},
-        "install_packages": {"type":"string","enum":["Yes","No"],"description":"Defaults from the dependency files changed."}
-    });
-    let mut log = record.clone();
-    log["allow_unpushed"] = json!({"type":"boolean","description":"Log even though the commit may not be pushed. Only with the user's agreement."});
-    log["force_duplicate"] = json!({"type":"boolean","description":"Add a second row for an already logged commit. Only with the user's agreement."});
+    let text = json!({"type":"string"});
+    let flag = json!({"type":"boolean"});
+    let yes_no = json!({"enum":["Yes","No"]});
     json!([
         {
-            "name": "repository_info",
-            "description": "Project name, branches, recent commits and the allowed environments and sides for a repository.",
-            "inputSchema": {"type":"object","properties":{"repo":repo,"branch":branch},"required":["repo"]},
-            "annotations": {"readOnlyHint": true}
-        },
-        {
-            "name": "preview_deployment",
-            "description": "Build the deployment record and check it against the sheet without writing anything.",
-            "inputSchema": {"type":"object","properties":record,"required":["repo","environment","side"]},
-            "annotations": {"readOnlyHint": true}
-        },
-        {
             "name": "log_deployment",
-            "description": "Write a deployment request to the team's Google Sheet and notify the tagged deployers. After a timeout, check pending_requests before retrying.",
-            "inputSchema": {"type":"object","properties":log,"required":["repo","commit","environment","side"]},
-            "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": true}
+            "description": "Log a deployment request in the team sheet and notify deployers. Errors list allowed values. Omitted fields are filled from the app and Git. allow_unpushed/force_duplicate only if the user agrees. After a timeout, check pending_requests before retrying.",
+            "inputSchema": {"type":"object","required":["repo","commit","environment","side"],"properties":{
+                "repo": {"type":"string","description":"Absolute path"},
+                "commit": {"type":"string","description":"Hash, or latest"},
+                "environment": text,
+                "side": {"type":"string","description":"Frontend, Backend"},
+                "deployers": {"type":"array","items":{"enum": DEPLOYERS}},
+                "notes": text,
+                "branch": text,
+                "deploy_on": {"type":"string","description":"YYYY-MM-DD; default today"},
+                "project": text,
+                "deployer_name": text,
+                "build_on_server": yes_no,
+                "install_packages": yes_no,
+                "dry_run": {"type":"boolean","description":"Preview without writing"},
+                "allow_unpushed": flag,
+                "force_duplicate": flag
+            }},
+            "annotations": {"destructiveHint": false}
+        },
+        {
+            "name": "repository_info",
+            "description": "Recent commits, branches and allowed values. Not needed before log_deployment.",
+            "inputSchema": {"type":"object","required":["repo"],"properties":{"repo":text,"branch":text,"limit":{"type":"integer","description":"Commits, default 5"}}},
+            "annotations": {"readOnlyHint": true}
         },
         {
             "name": "pending_requests",
-            "description": "Requests from this and last month that are not yet both deployed and checked.",
-            "inputSchema": {"type":"object","properties":{}},
+            "description": "Requests not yet deployed and checked, newest first.",
+            "inputSchema": {"type":"object","properties":{"project":text,"limit":{"type":"integer","description":"Default 10"}}},
             "annotations": {"readOnlyHint": true}
         }
     ])
+}
+
+fn clip(value: &str, max: usize) -> String {
+    match value.char_indices().nth(max) {
+        Some((end, _)) => format!("{}…", &value[..end]),
+        None => value.to_string(),
+    }
+}
+
+fn limit(args: &Value, default: usize, max: usize) -> usize {
+    args["limit"]
+        .as_u64()
+        .map_or(default, |n| (n as usize).clamp(1, max))
+}
+
+/// One short line per request; links and empty columns are left out.
+fn summary(row: &PendingRow) -> String {
+    let state = if row.deployed_status.eq_ignore_ascii_case("done") {
+        "awaiting check"
+    } else {
+        "waiting deploy"
+    };
+    [
+        format!("{} r{}", row.sheet, row.row),
+        row.project.clone(),
+        row.environment.clone(),
+        row.commit_id.chars().take(7).collect(),
+        row.deployer_name.clone(),
+        state.to_string(),
+        row.request_date.clone(),
+        clip(&row.additional_comments, 60),
+    ]
+    .into_iter()
+    .filter(|v| !v.is_empty())
+    .collect::<Vec<_>>()
+    .join(" | ")
 }
 
 fn text<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
@@ -209,7 +240,7 @@ struct Prepared {
 
 fn prepare(cfg: &Settings, args: &Value) -> Result<Prepared> {
     let repo = open_repo(args)?;
-    let commit = match text(args, "commit") {
+    let commit = match text(args, "commit").filter(|c| !c.eq_ignore_ascii_case("latest")) {
         Some(hash) => {
             let hash = hash.to_lowercase();
             ensure!(hash.len() >= 7, "commit needs at least 7 characters.");
@@ -282,37 +313,44 @@ fn call_tool(cfg: &Settings, name: &str, args: &Value) -> Result<Value> {
         "repository_info" => {
             let repo = open_repo(args)?;
             let (project, user) = identity(cfg, &repo);
+            let others = repo
+                .branches
+                .iter()
+                .map(|r| branch_label(r))
+                .filter(|r| *r != repo.branch);
             Ok(json!({
                 "project": project,
                 "deployer_name": user,
                 "branch": repo.branch,
-                "branches": repo.branches.iter().map(|r| branch_label(r)).collect::<Vec<_>>(),
-                "commits": repo.commits.iter().take(cfg.count.clamp(5, 200))
-                    .map(|c| json!({"hash":c.short,"subject":c.subject,"author":c.meta}))
+                "other_branches": others.clone().take(8).collect::<Vec<_>>(),
+                "more_branches": others.count().saturating_sub(8),
+                "commits": repo.commits.iter().take(limit(args, 5, 50))
+                    .map(|c| format!("{} {}", c.short, clip(&c.subject, 60)))
                     .collect::<Vec<_>>(),
                 "environments": cfg.environments,
                 "sides": cfg.sides,
-                "deployers": DEPLOYERS,
-                "connected": !cfg.url.is_empty(),
-            }))
-        }
-        "preview_deployment" => {
-            let p = prepare(cfg, args)?;
-            Ok(json!({
-                "record": p.review.record,
-                "install_packages": p.review.install,
-                "dependency_hint": p.review.hint,
-                "warning": p.review.warning,
-                "commit_subject": p.commit.subject,
             }))
         }
         "log_deployment" => {
+            let dry_run = args["dry_run"] == true;
             ensure!(
-                !cfg.url.is_empty(),
+                dry_run || !cfg.url.is_empty(),
                 "Open Deployment Log and set up Connection first."
             );
-            ensure!(text(args, "commit").is_some(), "commit is required.");
+            ensure!(
+                text(args, "commit").is_some(),
+                "commit is required (a hash, or latest)."
+            );
             let mut p = prepare(cfg, args)?;
+            let subject = clip(&p.commit.subject, 60);
+            if dry_run {
+                return Ok(json!({
+                    "record": p.review.record,
+                    "subject": subject,
+                    "install_packages": p.review.install,
+                    "warning": p.review.warning,
+                }));
+            }
             ensure!(
                 p.review.warning.is_empty() || args["allow_unpushed"] == true,
                 "Not logged. {} Push it, or set allow_unpushed if the user agrees.",
@@ -332,14 +370,37 @@ fn call_tool(cfg: &Settings, name: &str, args: &Value) -> Result<Value> {
                     v["duplicate"]["row"]
                 );
             }
-            Ok(v)
+            let record = &p.review.record;
+            Ok(json!({
+                "logged": format!(
+                    "{} {} {} {subject}",
+                    record["project"].as_str().unwrap_or_default(),
+                    record["environment"].as_str().unwrap_or_default(),
+                    p.commit.short
+                ),
+                "sheet": v["sheet"],
+                "row": v["row"],
+                "url": v["url"],
+            }))
         }
         "pending_requests" => {
             ensure!(
                 !cfg.url.is_empty(),
                 "Open Deployment Log and set up Connection first."
             );
-            Ok(json!(pending(&cfg.url)?))
+            let project = text(args, "project").map(normalized_name);
+            let rows: Vec<_> = pending(&cfg.url)?
+                .into_iter()
+                .filter(|r| {
+                    project
+                        .as_ref()
+                        .is_none_or(|p| normalized_name(&r.project) == *p)
+                })
+                .collect();
+            Ok(json!({
+                "total": rows.len(),
+                "rows": rows.iter().take(limit(args, 10, 200)).map(summary).collect::<Vec<_>>(),
+            }))
         }
         _ => bail!("Unknown tool: {name}"),
     }
@@ -362,12 +423,18 @@ mod tests {
         let init = send("initialize", json!({"protocolVersion":"2024-11-05"}));
         assert_eq!(init["result"]["protocolVersion"], "2024-11-05");
         assert_eq!(
-            send("tools/list", json!({}))["result"]["tools"][2]["name"],
+            send("tools/list", json!({}))["result"]["tools"][0]["name"],
             "log_deployment"
         );
         assert_eq!(send("nope", json!({}))["error"]["code"], -32601);
         let note = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
         assert!(handle(&note, || Ok(Settings::default())).is_none());
+    }
+
+    #[test]
+    fn definitions_stay_small() {
+        assert!(tools().to_string().len() < 2000);
+        assert_eq!(clip("héllo", 2), "hé…");
     }
 
     #[test]
@@ -399,13 +466,17 @@ mod tests {
             "repo": tmp.path(), "environment": "uat", "side": "backend",
             "deployer_name": "T", "deployers": ["yash"], "notes": "hi"
         });
-        let preview = call_tool(&cfg, "preview_deployment", &args)?;
+        args["commit"] = json!("latest");
+        args["dry_run"] = json!(true);
+        let preview = call_tool(&cfg, "log_deployment", &args)?;
         assert_eq!(preview["record"]["environment"], "Uat");
         assert_eq!(preview["record"]["additionalComments"], "@yash hi");
         assert!(!preview["warning"].as_str().unwrap().is_empty());
+        args["dry_run"] = json!(false);
         assert!(call_tool(&cfg, "log_deployment", &args).is_err());
+        args["dry_run"] = json!(true);
         args["deployers"] = json!([]);
-        assert!(call_tool(&cfg, "preview_deployment", &args).is_err());
+        assert!(call_tool(&cfg, "log_deployment", &args).is_err());
         Ok(())
     }
 }

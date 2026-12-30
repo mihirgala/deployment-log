@@ -42,12 +42,11 @@ On macOS the executable is `Deployment Log.app/Contents/MacOS/deployment-log` in
 
 | Tool | Writes | Purpose |
 | --- | --- | --- |
-| `repository_info` | No | Project name, branches, recent commits, environments and sides |
-| `preview_deployment` | No | Build the record and check it against the sheet |
-| `log_deployment` | Yes | Add the row and notify the tagged deployers |
-| `pending_requests` | No | List requests not yet deployed and checked |
+| `log_deployment` | Yes, unless `dry_run` | Add the row and notify the tagged deployers |
+| `repository_info` | No | Recent commits (5 by default), branches, environments and sides |
+| `pending_requests` | No | Requests not yet deployed and checked (10 by default, optional project filter) |
 
-Logging needs an explicit commit, environment, side and at least one tagged deployer. As in the app, a commit that may be unpushed and a duplicate are refused unless the agent sets `allow_unpushed` or `force_duplicate`.
+Results are kept short to save agent tokens. Logging takes one call: it needs a commit hash or `latest`, environment, side and at least one tagged deployer. As in the app, a commit that may be unpushed and a duplicate are refused unless the agent sets `allow_unpushed` or `force_duplicate`.
 
 ## Running in the background
 
@@ -67,7 +66,7 @@ Build from the source folder with Rust MSVC, Visual Studio C++ Build Tools and a
 
 GitHub Actions builds and tests Windows x64, macOS on Apple silicon and Linux x64 on pushes to main, version tags, pull requests and manual runs. Download the appropriate artifact from a successful run within 14 days. Extract the inner tar archive on Linux and macOS to preserve executable permissions. The macOS app uses an ad hoc signature and is not notarized. Windows binaries are unsigned. Linux needs a graphical desktop, Vulkan drivers, a Secret Service provider and a file chooser portal. All platforms require Git on PATH.
 
-Pushing a version tag such as `v0.2.1` also publishes a GitHub Release with `deployment-log-windows-x64.exe`, `deployment-log-macos-arm64.tar.gz`, `deployment-log-linux-x64.tar.gz` and `SHA256SUMS.txt`. Tag builds report the tag version to the updater; other builds use the version in Cargo.toml (currently 0.3.8). Tags containing a hyphen are published as prereleases and are not offered as automatic updates. Install a build containing the updater once manually, for example the v0.2.0 release; later releases install automatically.
+Pushing a version tag such as `v0.2.1` also publishes a GitHub Release with `deployment-log-windows-x64.exe`, `deployment-log-macos-arm64.tar.gz`, `deployment-log-linux-x64.tar.gz` and `SHA256SUMS.txt`. Tag builds report the tag version to the updater; other builds use the version in Cargo.toml (currently 0.3.9). Tags containing a hyphen are published as prereleases and are not offered as automatic updates. Install a build containing the updater once manually, for example the v0.2.0 release; later releases install automatically.
 
 ## Auto update
 
