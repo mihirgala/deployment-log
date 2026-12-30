@@ -26,6 +26,29 @@ The bell popup has a **View all** button that opens the **Pending work** page wi
 
 The **Pending requests** button in the header lists requests that are not yet both deployed and checked, newest first, covering this month and last month (up to 200 rows). It works with Deployer mode on or off and has two tabs: **Made by you** (rows whose Deployer Name matches **Your name** in Connection, or the Deployer field if that is blank, or before a repository is open, the Deployer name saved on most repositories) and **All**. Each row shows whether it is waiting to deploy or awaiting a check, and **Open row** opens it in Google Sheets. The list is read-only and refreshes every 10 seconds.
 
+## Agents (MCP)
+
+`deployment-log --mcp` runs a local MCP server over stdio so coding agents can record deployment requests. It opens no window, and uses the URL, team key and saved project and deployer names from the app, so set up Connection in the app first. It never builds, pushes or deploys.
+
+The **MCP** button in the header opens a page showing whether T3 Code, Claude Code, Claude Desktop, Codex, Cursor, VS Code, Gemini CLI, Antigravity and Windsurf have the server registered, with one-click **Connect** and **Disconnect**. Only the `deployment-log` entry is changed, the previous config is kept beside it as `*.deployment-log.bak`, and a file that cannot be parsed (for example one with comments) is left alone. Restart the agent after connecting. **Recent agent sessions** lists agents that have actually started the server. **Copy setup** copies the JSON for any other agent.
+
+To register by hand, use the full path of the executable, for example:
+
+```
+claude mcp add --scope user deployment-log -- "C:\path\to\deployment-log.exe" --mcp
+```
+
+On macOS the executable is `Deployment Log.app/Contents/MacOS/deployment-log` inside the app bundle.
+
+| Tool | Writes | Purpose |
+| --- | --- | --- |
+| `repository_info` | No | Project name, branches, recent commits, environments and sides |
+| `preview_deployment` | No | Build the record and check it against the sheet |
+| `log_deployment` | Yes | Add the row and notify the tagged deployers |
+| `pending_requests` | No | List requests not yet deployed and checked |
+
+Logging needs an explicit commit, environment, side and at least one tagged deployer. As in the app, a commit that may be unpushed and a duplicate are refused unless the agent sets `allow_unpushed` or `force_duplicate`.
+
 ## Running in the background
 
 Closing the window does not quit Deployment Log: it keeps running in the system tray (menu bar on macOS) so deployer notifications keep arriving. Click the tray icon, or choose **Open Deployment Log**, to bring the window back; **Quit Deployment Log** in the tray menu is the only way to exit. Launching the app again while it is running just shows the existing window. On macOS the Dock icon disappears while the window is closed (menu-bar only) and returns when you reopen it.
@@ -44,7 +67,7 @@ Build from the source folder with Rust MSVC, Visual Studio C++ Build Tools and a
 
 GitHub Actions builds and tests Windows x64, macOS on Apple silicon and Linux x64 on pushes to main, version tags, pull requests and manual runs. Download the appropriate artifact from a successful run within 14 days. Extract the inner tar archive on Linux and macOS to preserve executable permissions. The macOS app uses an ad hoc signature and is not notarized. Windows binaries are unsigned. Linux needs a graphical desktop, Vulkan drivers, a Secret Service provider and a file chooser portal. All platforms require Git on PATH.
 
-Pushing a version tag such as `v0.2.1` also publishes a GitHub Release with `deployment-log-windows-x64.exe`, `deployment-log-macos-arm64.tar.gz`, `deployment-log-linux-x64.tar.gz` and `SHA256SUMS.txt`. Tag builds report the tag version to the updater; other builds use the version in Cargo.toml (currently 0.2.0). Tags containing a hyphen are published as prereleases and are not offered as automatic updates. Install a build containing the updater once manually, for example the v0.2.0 release; later releases install automatically.
+Pushing a version tag such as `v0.2.1` also publishes a GitHub Release with `deployment-log-windows-x64.exe`, `deployment-log-macos-arm64.tar.gz`, `deployment-log-linux-x64.tar.gz` and `SHA256SUMS.txt`. Tag builds report the tag version to the updater; other builds use the version in Cargo.toml (currently 0.3.8). Tags containing a hyphen are published as prereleases and are not offered as automatic updates. Install a build containing the updater once manually, for example the v0.2.0 release; later releases install automatically.
 
 ## Auto update
 

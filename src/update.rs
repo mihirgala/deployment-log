@@ -426,7 +426,7 @@ fn download(
     Ok(())
 }
 
-fn running_exe() -> Result<PathBuf> {
+pub fn running_exe() -> Result<PathBuf> {
     let exe = std::env::current_exe().context("Cannot locate the running Deployment Log app.")?;
     Ok(normalize_path(exe))
 }
@@ -487,7 +487,13 @@ fn replace_file_with_update(target: &Path, new_file: &Path) -> Result<()> {
             target.display()
         )
     })?;
-    let _ = fs::remove_file(&old);
+    // An MCP server started from an earlier build keeps `.old` locked.
+    let old = match fs::remove_file(&old) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            target.with_file_name(format!("{name}.{}.old", std::process::id()))
+        }
+        _ => old,
+    };
     fs::rename(target, &old).with_context(|| {
         format!(
             "Cannot replace {} while it is running. Move Deployment Log to a folder you can write to, then try again.",
@@ -515,6 +521,13 @@ pub fn cleanup_previous() {
         return;
     };
     let _ = fs::remove_file(exe.with_file_name(format!("{name}.old")));
+    let entries = exe.parent().and_then(|dir| fs::read_dir(dir).ok());
+    for entry in entries.into_iter().flatten().flatten() {
+        let file = entry.file_name().to_string_lossy().into_owned();
+        if file.starts_with(&format!("{name}.")) && file.ends_with(".old") {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
     let _ = fs::remove_file(exe.with_file_name(format!("{name}.new")));
 }
 

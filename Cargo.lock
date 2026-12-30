@@ -1406,7 +1406,7 @@ checksum = "ac6b926516df9c60bfa16e107b21086399f8285a44ca9711344b9e553c5146e2"
 
 [[package]]
 name = "deployment-log"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1430,6 +1430,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "toml_edit 0.22.27",
  "tray-icon",
  "windows 0.62.2",
  "windows-registry 0.6.1",

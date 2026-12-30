@@ -1,8 +1,10 @@
 #![windows_subsystem = "windows"]
+mod agents;
 mod autostart;
 mod background;
 mod core;
 mod icons;
+mod mcp;
 mod notify;
 mod update;
 use crate::core::*;
@@ -21,7 +23,7 @@ fn name(p: &Path) -> String {
         .to_string_lossy()
         .into_owned()
 }
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use gpui::*;
 use gpui_component::{
     Root, Theme, ThemeMode,
@@ -62,6 +64,10 @@ enum Action {
     DismissNotice(String),
     OpenNotices,
     OpenRequests,
+    OpenAgents,
+    /// Register (`true`) or remove the MCP server for `agents[i]`.
+    SetAgent(usize, bool),
+    CopyMcp,
     /// `true` shows only requests made by this user.
     RequestTab(bool),
     OpenRow(String),
@@ -76,6 +82,7 @@ enum Action {
 enum ListPage {
     Work,
     Requests,
+    Agents,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -172,6 +179,8 @@ struct Desk {
     notice_busy: std::collections::BTreeSet<String>,
     notice_errors: std::collections::BTreeMap<String, String>,
     tags: std::collections::BTreeSet<String>,
+    agents: Vec<(agents::Agent, agents::Status)>,
+    agent_clients: Vec<(String, String)>,
 }
 fn choices(s: &str) -> impl Iterator<Item = &str> {
     s.split(',').map(str::trim).filter(|x| !x.is_empty())
@@ -254,6 +263,8 @@ impl Desk {
             icons: Default::default(),
             picking_branch: None,
             drafts: Default::default(),
+            agents: vec![],
+            agent_clients: vec![],
             build_manual: false,
             build_serial: 0,
             update: UpdateState::Idle,
@@ -1327,6 +1338,31 @@ impl Desk {
                 self.notices_open = false;
                 self.refresh_pending(cx);
             }
+            Action::OpenAgents => {
+                self.list_page = Some(ListPage::Agents);
+                self.settings = false;
+                self.review = None;
+                self.notices_open = false;
+                self.status.clear();
+                self.refresh_agents();
+            }
+            Action::SetAgent(i, on) => {
+                let exe = update::running_exe()?;
+                let agent = self.agents.get(i).context("Refresh the list.")?.0.clone();
+                let result = agents::set(&agent, on.then_some(exe.as_path()));
+                self.refresh_agents();
+                result?;
+                self.status = format!(
+                    "{} {}. Restart it to apply.",
+                    agent.name,
+                    if on { "connected" } else { "disconnected" }
+                );
+            }
+            Action::CopyMcp => {
+                let snippet = agents::snippet(&update::running_exe()?);
+                cx.write_to_clipboard(ClipboardItem::new_string(snippet));
+                self.status = "MCP setup copied.".into();
+            }
             Action::RequestTab(mine) => self.requests_mine = mine,
             Action::OpenRow(url) => open_sheet(&url, cx)?,
             Action::Tag(name) => {
@@ -1381,7 +1417,8 @@ impl Desk {
             Action::MarkNotice(_) | Action::MarkSelected => Some(I::Check),
             Action::OpenNotices => Some(I::Bell),
             Action::RefreshNotices => Some(I::Redo2),
-            Action::DismissNotice(_) => Some(I::Close),
+            Action::DismissNotice(_) | Action::SetAgent(_, false) => Some(I::Close),
+            Action::SetAgent(_, true) => Some(I::Check),
             Action::Pick(_, _) | Action::Tag(_) if on => Some(I::Check),
             _ => None,
         };
@@ -1610,6 +1647,7 @@ impl Desk {
         match self.list_page {
             Some(ListPage::Work) => return self.notices_page_view(base, cx),
             Some(ListPage::Requests) => return self.requests_page_view(base, cx),
+            Some(ListPage::Agents) => return self.agents_page_view(base, cx),
             None => {}
         }
         if let Some(v) = &self.success {
@@ -2146,6 +2184,114 @@ impl Desk {
             )))
     }
     /// Read-only list of every open request, or only the ones this user made.
+    fn refresh_agents(&mut self) {
+        let exe = update::running_exe().unwrap_or_default();
+        self.agents = agents::detect()
+            .into_iter()
+            .map(|agent| {
+                let status = agents::status(&agent, &exe);
+                (agent, status)
+            })
+            .collect();
+        self.agent_clients = mcp::recent_clients();
+    }
+    fn agents_page_view(&self, base: Div, cx: &Context<Self>) -> Div {
+        use agents::Status;
+        let mut list = col().gap_2();
+        // Installed agents first.
+        let mut order: Vec<_> = self.agents.iter().enumerate().collect();
+        order.sort_by_key(|(_, (agent, _))| !agent.installed);
+        for (i, (agent, status)) in order {
+            let (text, color) = match status {
+                Status::Connected => ("Connected".to_string(), 0x34d399),
+                Status::OtherCopy { missing: true } => (
+                    "Broken · the registered app file is missing".into(),
+                    0xfbbf24,
+                ),
+                Status::OtherCopy { missing: false } => (
+                    "Connected to another copy of Deployment Log".into(),
+                    0xfbbf24,
+                ),
+                Status::Unreadable(error) => (error.clone(), 0xfbbf24),
+                Status::NotConnected if agent.installed => ("Not connected".into(), 0xa1a1aa),
+                Status::NotConnected => ("Not found on this computer".into(), 0x71717a),
+            };
+            let button = |id: &str, text: &'static str, on: bool, light: bool| {
+                self.btn(
+                    format!("{id}-{i}"),
+                    text,
+                    Action::SetAgent(i, on),
+                    light,
+                    cx,
+                )
+            };
+            let mut actions = row().flex_none();
+            match status {
+                Status::Connected => {
+                    actions = actions.child(button("off", "Disconnect", false, false))
+                }
+                Status::OtherCopy { .. } => {
+                    actions = actions
+                        .child(button("on", "Use this app", true, true))
+                        .child(button("off", "Disconnect", false, false))
+                }
+                Status::NotConnected if agent.installed => {
+                    actions = actions.child(button("on", "Connect", true, true))
+                }
+                _ => {}
+            }
+            list = list.child(
+                row()
+                    .gap_3()
+                    .p_3()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .bg(rgb(0x151517))
+                    .child(dot(color))
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(caption(agent.name))
+                            .child(div().text_xs().text_color(rgb(color)).child(text))
+                            .child(
+                                label(&agent.config.display().to_string())
+                                    .text_xs()
+                                    .truncate(),
+                            ),
+                    )
+                    .child(actions),
+            );
+        }
+        let mut recent = col().gap_1().child(caption("Recent agent sessions"));
+        if self.agent_clients.is_empty() {
+            recent = recent.child(label(
+                "No agent has started the server yet. Connect one, restart it, then press Refresh.",
+            ));
+        }
+        for (client, seen) in &self.agent_clients {
+            recent = recent.child(label(&format!("{client} · {seen}")));
+        }
+        base.child(title("Agents · MCP"))
+            .child(label(
+                "Let AI agents log deployments through this app. They use your Connection settings and never build, push or deploy.",
+            ))
+            .when(self.cfg.url.is_empty(), |b| {
+                b.child(warn("Set up Connection first, or agents cannot log anything."))
+            })
+            .child(
+                row()
+                    .flex_wrap()
+                    .child(self.btn("mcp-copy", "Copy setup", Action::CopyMcp, false, cx))
+                    .child(div().flex_1())
+                    .child(self.btn("mcp-refresh", "Refresh", Action::OpenAgents, false, cx))
+                    .child(self.btn("mcp-back", "Back", Action::Back, false, cx)),
+            )
+            .child(list)
+            .child(recent)
+    }
     fn requests_page_view(&self, base: Div, cx: &Context<Self>) -> Div {
         let identity = self.notification_identity(cx);
         let mine_count = self
@@ -2989,6 +3135,9 @@ impl Render for Desk {
                             cx,
                         ))
                     })
+                    .when(!locked, |b| {
+                        b.child(self.btn("agents", "MCP", Action::OpenAgents, false, cx))
+                    })
                     .child(self.notification_bell(cx))
                     .when(!locked, |b| {
                         b.child(self.btn("config", "Connection", Action::Settings, false, cx))
@@ -3086,6 +3235,14 @@ fn has_flag(flag: &str) -> bool {
     std::env::args_os().any(|a| a.to_string_lossy() == flag)
 }
 fn main() {
+    // Agent mode: no window, tray, instance lock or updater.
+    if has_flag("--mcp") {
+        if let Err(e) = mcp::serve() {
+            eprintln!("{e:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     // One instance only: a second launch asks the running one to show itself.
     if !background::acquire_instance(has_flag("--restarted")) {
         return;
